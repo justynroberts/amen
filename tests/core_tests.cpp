@@ -1,0 +1,265 @@
+// Headless tests for the Amen! core.
+//   c++ -O2 -std=c++17 -I core tests/core_tests.cpp -o core_tests && ./core_tests [wav-output-dir]
+#include "AmenEngine.h"
+#include "DemoBreak.h"
+
+#include <cstdio>
+#include <cstring>
+#include <string>
+
+using namespace amen;
+
+static int failures = 0;
+#define CHECK(cond, msg) do { if (! (cond)) { ++failures; std::printf ("FAIL  %s  (line %d)\n", msg, __LINE__); } else std::printf ("ok    %s\n", msg); } while (0)
+
+static void writeWav (const std::string& path, const std::vector<float>& L, const std::vector<float>& R, int rate)
+{
+    FILE* f = std::fopen (path.c_str(), "wb");
+    if (! f) return;
+    const uint32_t n = (uint32_t) L.size(), bytes = n * 4;
+    const auto u32 = [&] (uint32_t v) { std::fwrite (&v, 4, 1, f); };
+    const auto u16 = [&] (uint16_t v) { std::fwrite (&v, 2, 1, f); };
+    std::fwrite ("RIFF", 1, 4, f); u32 (36 + bytes); std::fwrite ("WAVEfmt ", 1, 8, f);
+    u32 (16); u16 (1); u16 (2); u32 ((uint32_t) rate); u32 ((uint32_t) rate * 4); u16 (4); u16 (16);
+    std::fwrite ("data", 1, 4, f); u32 (bytes);
+    for (uint32_t i = 0; i < n; ++i)
+    {
+        u16 ((uint16_t) (int16_t) (std::clamp (L[i], -1.0f, 1.0f) * 32767.0f));
+        u16 ((uint16_t) (int16_t) (std::clamp (R[i], -1.0f, 1.0f) * 32767.0f));
+    }
+    std::fclose (f);
+}
+
+static bool samePattern (const Pattern& a, const Pattern& b)
+{
+    if (a.numSteps != b.numSteps) return false;
+    for (int i = 0; i < a.numSteps; ++i)
+    {
+        const Step& x = a.steps[(size_t) i]; const Step& y = b.steps[(size_t) i];
+        if (x.slice != y.slice || x.repeats != y.repeats || x.reverse != y.reverse || x.pitch != y.pitch || x.gate != y.gate) return false;
+    }
+    return true;
+}
+
+static void printPattern (const Loop& lp, const Pattern& p)
+{
+    for (int b = 0; b < p.numSteps / 16; ++b)
+    {
+        std::printf ("      bar %d  ", b + 1);
+        for (int s = 0; s < 16; ++s)
+        {
+            const Step& st = p.steps[(size_t) (b * 16 + s)];
+            char c = '.';
+            if (st.slice == kCut) c = '-';
+            else if (st.slice >= 0) c = "KSHg"[(int) lp.slices[(size_t) st.slice].kind];
+            std::printf ("%c%c", c, st.reverse ? '<' : (st.repeats > 1 ? (char) ('0' + st.repeats) : ' '));
+            if (s % 4 == 3) std::printf (" ");
+        }
+        std::printf ("\n");
+    }
+}
+
+int main (int argc, char** argv)
+{
+    const std::string outDir = argc > 1 ? argv[1] : "";
+
+    Loop lp;
+    makeDemoBreak (lp);
+    analyse (lp, 0, 16, true);
+
+    std::printf ("loop: %d samples, %d bars, %.1f bpm, %d slices\n      kinds ", lp.length(), lp.bars, lp.bpm(), lp.numSlices);
+    for (int i = 0; i < lp.numSlices; ++i) std::printf ("%c%s", "KSHg"[(int) lp.slices[(size_t) i].kind], i % 16 == 15 ? " " : "");
+    std::printf ("\n");
+
+    CHECK (lp.bars == 2, "bar count guessed as 2");
+    CHECK (lp.numSlices == 32, "32 slices on a 1/16 grid");
+    CHECK (std::abs (lp.bpm() - 165.0) < 0.1, "source tempo reads 165");
+    const auto kind = [&] (int i) { return lp.slices[(size_t) i].kind; };
+    CHECK (kind (0) == Kind::Kick && kind (2) == Kind::Kick && kind (10) == Kind::Kick && kind (11) == Kind::Kick && kind (16) == Kind::Kick, "kicks classified");
+    CHECK (kind (4) == Kind::Snare && kind (12) == Kind::Snare && kind (20) == Kind::Snare && kind (28) == Kind::Snare && kind (31) == Kind::Snare, "snares classified");
+    CHECK (kind (6) == Kind::Hat || kind (6) == Kind::Ghost, "hat is not mistaken for a kick or snare");
+    bool mono = true;
+    for (int i = 1; i < lp.numSlices; ++i) mono = mono && lp.slices[(size_t) i].start > lp.slices[(size_t) (i - 1)].start && lp.slices[(size_t) (i - 1)].end == lp.slices[(size_t) i].start;
+    CHECK (mono && lp.slices[(size_t) (lp.numSlices - 1)].end == lp.length(), "slices are contiguous and ordered");
+
+    // Swung hits should have pulled the odd slice starts later than the plain grid.
+    const double grid = (double) lp.length() / lp.numSlices;
+    CHECK (lp.slices[7].start > (int) (7 * grid) + 50, "transient snap follows the swing");
+
+    // Template styles hold their anchors whatever the chaos.
+    {
+        GenParams gp; gp.style = Style::TwoStep; gp.chaos = 1.0f; gp.rolls = 0.0f; gp.reverse = 0.0f; gp.phraseBars = 8; gp.seed = 7;
+        Pattern p; generate (p, lp, gp, 3);
+        bool ok = true;
+        for (int b = 0; b < 8; ++b)
+        {
+            ok = ok && kind (p.steps[(size_t) (b * 16)].slice) == Kind::Kick && kind (p.steps[(size_t) (b * 16 + 10)].slice) == Kind::Kick;
+            ok = ok && kind (p.steps[(size_t) (b * 16 + 4)].slice) == Kind::Snare && kind (p.steps[(size_t) (b * 16 + 12)].slice) == Kind::Snare;
+        }
+        CHECK (ok, "two-step keeps kick on 1 and snares on 2 and 4 at full chaos");
+    }
+
+    // Chaos 0, no rolls, no reverse on the Amen style is the original loop.
+    {
+        GenParams gp; gp.style = Style::Amen; gp.chaos = 0; gp.rolls = 0; gp.reverse = 0; gp.phraseBars = 4;
+        Pattern p; generate (p, lp, gp, 0);
+        bool ok = true;
+        for (int i = 0; i < 64; ++i) ok = ok && p.steps[(size_t) i].slice == i % 32 && p.steps[(size_t) i].repeats == 1 && ! p.steps[(size_t) i].reverse;
+        CHECK (ok, "Amen style with everything at zero plays the loop straight");
+    }
+
+    // Deterministic, seed-sensitive, variation-sensitive.
+    {
+        GenParams gp; gp.style = Style::Jungle; gp.chaos = 0.6f; gp.rolls = 0.8f; gp.reverse = 0.5f; gp.phraseBars = 4; gp.seed = 42;
+        Pattern a, b, c, d;
+        generate (a, lp, gp, 0); generate (b, lp, gp, 0);
+        CHECK (samePattern (a, b), "same seed gives the same pattern");
+        GenParams g2 = gp; g2.seed = 43; generate (c, lp, g2, 0);
+        CHECK (! samePattern (a, c), "different seed gives a different pattern");
+        generate (d, lp, gp, 1);
+        CHECK (! samePattern (a, d), "evolve variation changes the edits");
+        bool anchors = true;
+        for (int bar = 0; bar < 4; ++bar) anchors = anchors && a.steps[(size_t) (bar * 16)].slice == d.steps[(size_t) (bar * 16)].slice;
+        CHECK (anchors, "evolve keeps the downbeats");
+        std::printf ("      jungle, seed 42:\n"); printPattern (lp, a);
+    }
+
+    // Rolls at full: the last bar ends in retriggers.
+    {
+        GenParams gp; gp.style = Style::Jungle; gp.chaos = 0.2f; gp.rolls = 1.0f; gp.reverse = 0; gp.phraseBars = 4; gp.seed = 5;
+        int rolled = 0;
+        for (int v = 0; v < 20; ++v)
+        {
+            Pattern p; generate (p, lp, gp, (uint32_t) v);
+            if (p.steps[63].repeats >= 4) ++rolled;
+        }
+        CHECK (rolled == 20, "rolls at full always end the phrase on a fast retrigger");
+    }
+
+    // Reverse at full shows up, zero never does.
+    {
+        GenParams gp; gp.style = Style::Liquid; gp.chaos = 0.2f; gp.rolls = 0; gp.phraseBars = 4; gp.seed = 9;
+        int with = 0, without = 0;
+        for (int v = 0; v < 20; ++v)
+        {
+            Pattern p, q;
+            gp.reverse = 1.0f; generate (p, lp, gp, (uint32_t) v);
+            gp.reverse = 0.0f; generate (q, lp, gp, (uint32_t) v);
+            for (int i = 0; i < 64; ++i) { with += p.steps[(size_t) i].reverse; without += q.steps[(size_t) i].reverse; }
+        }
+        CHECK (with >= 20 && without == 0, "reverse knob controls reversed hits");
+    }
+
+    // Locked steps survive.
+    {
+        GenParams gp; gp.phraseBars = 4; gp.chaos = 1.0f;
+        Pattern p; generate (p, lp, gp, 0);
+        Step mine; mine.slice = 3; mine.reverse = true; mine.repeats = 3; mine.locked = true;
+        p.steps[21] = mine;
+        generate (p, lp, gp, 9);
+        CHECK (p.steps[21].slice == 3 && p.steps[21].reverse && p.steps[21].repeats == 3 && p.steps[21].locked, "locked step survives regeneration");
+    }
+
+    // Coarser and finer grids, and odd bar settings, do not break anything.
+    {
+        bool ok = true;
+        for (int grid : { 8, 16, 32 })
+            for (int bars : { 0, 1, 2, 4, 8 })
+            {
+                Loop l2; makeDemoBreak (l2); analyse (l2, bars, grid, true);
+                ok = ok && l2.numSlices > 0 && l2.numSlices <= kMaxSlices;
+                for (int st = 0; st < (int) Style::Count; ++st)
+                {
+                    GenParams gp; gp.style = (Style) st; gp.chaos = 1; gp.rolls = 1; gp.reverse = 1; gp.phraseBars = 8;
+                    Pattern p; generate (p, l2, gp, 1);
+                    for (int i = 0; i < p.numSteps; ++i) ok = ok && p.steps[(size_t) i].slice >= kCut && p.steps[(size_t) i].slice < l2.numSlices;
+                }
+            }
+        CHECK (ok, "every grid, bar count and style generates in-range slices");
+    }
+
+    // Render every style through the host-synced engine.
+    {
+        const double rate = 48000.0, bpm = 174.0;
+        bool finite = true, loud = true, bounded = true;
+        for (int st = 0; st < (int) Style::Count; ++st)
+        {
+            Engine e; e.prepare (rate); e.setLoop (&lp);
+            GenParams gp; gp.style = (Style) st; gp.chaos = 0.5f; gp.rolls = 0.7f; gp.reverse = 0.4f; gp.phraseBars = 4; gp.seed = 11; gp.evolve = true;
+            PlayParams pp;
+            const int total = (int) (8 * 240.0 / bpm * rate);
+            std::vector<float> L ((size_t) total), R ((size_t) total);
+            const int block = 256;
+            for (int pos = 0; pos < total; pos += block)
+                e.process (L.data() + pos, R.data() + pos, std::min (block, total - pos), pos * bpm / 60.0 / rate, bpm, true, gp, pp);
+            double sum = 0; float peak = 0;
+            for (int i = 0; i < total; ++i) { finite = finite && std::isfinite (L[(size_t) i]); sum += L[(size_t) i] * L[(size_t) i]; peak = std::max (peak, std::abs (L[(size_t) i])); }
+            const double rms = std::sqrt (sum / total);
+            std::printf ("      %-10s rms %.3f  peak %.3f\n", styleDef ((Style) st).name, rms, peak);
+            loud = loud && rms > 0.02; bounded = bounded && peak < 1.6f;
+            if (! outDir.empty()) writeWav (outDir + "/amen-" + styleDef ((Style) st).name + ".wav", L, R, (int) rate);
+        }
+        CHECK (finite, "output is finite in every style");
+        CHECK (loud, "every style makes sound");
+        CHECK (bounded, "no runaway peaks");
+    }
+
+    // Block size must not change the result.
+    {
+        const double rate = 44100.0, bpm = 174.0;
+        GenParams gp; gp.style = Style::Neuro; gp.chaos = 0.7f; gp.rolls = 0.9f; gp.reverse = 0.5f; gp.seed = 3;
+        PlayParams pp; pp.pitch = -2.0f;
+        const int total = (int) (4 * 240.0 / bpm * rate);
+        std::vector<float> a ((size_t) total), b ((size_t) total), scratch ((size_t) total);
+        for (int pass = 0; pass < 2; ++pass)
+        {
+            Engine e; e.prepare (rate); e.setLoop (&lp);
+            const int block = pass == 0 ? 64 : 1024;
+            auto& dst = pass == 0 ? a : b;
+            for (int pos = 0; pos < total; pos += block)
+                e.process (dst.data() + pos, scratch.data() + pos, std::min (block, total - pos), pos * bpm / 60.0 / rate, bpm, true, gp, pp);
+        }
+        double diff = 0;
+        for (int i = 0; i < total; ++i) diff = std::max (diff, (double) std::abs (a[(size_t) i] - b[(size_t) i]));
+        std::printf ("      max difference between 64 and 1024 sample blocks: %.6f\n", diff);
+        CHECK (diff < 1.0e-3, "block size does not change the audio");
+    }
+
+    // Straight playback at the source tempo reproduces the loop (retriggering is transparent).
+    {
+        GenParams gp; gp.style = Style::Amen; gp.chaos = 0; gp.rolls = 0; gp.reverse = 0; gp.phraseBars = 2; gp.evolve = false;
+        Loop flat; makeDemoBreak (flat);
+        flat.L.resize (flat.L.size() - flat.L.size() % 32); flat.R.resize (flat.L.size());   // whole samples per step
+        analyse (flat, 0, 16, false);                                                        // no snap, exact grid
+        Pattern p; generate (p, flat, gp, 0);
+        std::vector<float> L, R;
+        renderPattern (flat, p, PlayParams(), flat.rate, flat.bpm(), L, R);
+        // Skip the opening fade-in, and allow each slice to land one sample late (step
+        // boundaries are computed in floating point).
+        double err = 0, ref = 0;
+        const int n = std::min ((int) L.size(), flat.length());
+        for (int i = 200; i < n; ++i)
+        {
+            const double a = L[(size_t) i] - flat.L[(size_t) i], b = L[(size_t) i] - flat.L[(size_t) (i - 1)];
+            err += std::min (a * a, b * b);
+            ref += flat.L[(size_t) i] * flat.L[(size_t) i];
+        }
+        std::printf ("      straight render error: %.1f dB\n", 10.0 * std::log10 (err / ref + 1.0e-12));
+        CHECK (err / ref < 0.001, "straight render matches the source loop");
+    }
+
+    // Stopping the transport fades out instead of cutting.
+    {
+        Engine e; e.prepare (48000.0); e.setLoop (&lp);
+        GenParams gp; PlayParams pp;
+        std::vector<float> L (4096), R (4096);
+        e.process (L.data(), R.data(), 2048, 0.0, 174.0, true, gp, pp);
+        e.process (L.data(), R.data(), 4096, 0.0, 174.0, false, gp, pp);
+        bool silentAtEnd = true;
+        for (int i = 2048; i < 4096; ++i) silentAtEnd = silentAtEnd && L[(size_t) i] == 0.0f;
+        CHECK (std::abs (L[0]) > 0.0f && silentAtEnd, "stop fades the ringing hit then goes silent");
+    }
+
+    std::printf ("\n%s (%d failure%s)\n", failures == 0 ? "ALL PASSED" : "FAILED", failures, failures == 1 ? "" : "s");
+    return failures == 0 ? 0 : 1;
+}

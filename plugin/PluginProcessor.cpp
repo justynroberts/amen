@@ -1,0 +1,423 @@
+#include "PluginProcessor.h"
+
+#include "DemoBreak.h"
+#include "PluginEditor.h"
+#include "Presets.h"
+
+namespace
+{
+const int kPhraseChoices[] = { 1, 2, 4, 8 };
+
+juce::StringArray styleNames()
+{
+    juce::StringArray names;
+    for (int i = 0; i < (int) amen::Style::Count; ++i)
+        names.add (amen::styleDef ((amen::Style) i).name);
+    return names;
+}
+}
+
+juce::AudioProcessorValueTreeState::ParameterLayout AmenProcessor::createLayout()
+{
+    using namespace juce;
+    AudioProcessorValueTreeState::ParameterLayout layout;
+
+    const auto percent = AudioParameterFloatAttributes()
+                             .withStringFromValueFunction ([] (float v, int) { return String (roundToInt (v * 100.0f)); })
+                             .withValueFromStringFunction ([] (const String& s) { return s.getFloatValue() / 100.0f; });
+
+    layout.add (std::make_unique<AudioParameterChoice> (ParameterID { "style", 1 }, "Style", styleNames(), 1));
+    layout.add (std::make_unique<AudioParameterFloat> (ParameterID { "chaos", 1 }, "Chaos", NormalisableRange<float> (0.0f, 1.0f, 0.01f), 0.45f, percent));
+    layout.add (std::make_unique<AudioParameterFloat> (ParameterID { "rolls", 1 }, "Rolls", NormalisableRange<float> (0.0f, 1.0f, 0.01f), 0.6f, percent));
+    layout.add (std::make_unique<AudioParameterFloat> (ParameterID { "reverse", 1 }, "Reverse", NormalisableRange<float> (0.0f, 1.0f, 0.01f), 0.3f, percent));
+    layout.add (std::make_unique<AudioParameterChoice> (ParameterID { "phrase", 1 }, "Phrase", StringArray { "1 bar", "2 bars", "4 bars", "8 bars" }, 2));
+    layout.add (std::make_unique<AudioParameterInt> (ParameterID { "seed", 1 }, "Seed", 0, 999, presetSeed (8)));
+    layout.add (std::make_unique<AudioParameterBool> (ParameterID { "evolve", 1 }, "Evolve", true));
+    layout.add (std::make_unique<AudioParameterFloat> (ParameterID { "pitch", 1 }, "Pitch", NormalisableRange<float> (-12.0f, 12.0f, 1.0f), 0.0f,
+                                                       AudioParameterFloatAttributes().withStringFromValueFunction ([] (float v, int) { return (v > 0 ? "+" : "") + String (roundToInt (v)) + " st"; })));
+    layout.add (std::make_unique<AudioParameterFloat> (ParameterID { "gate", 1 }, "Gate", NormalisableRange<float> (0.1f, 1.0f, 0.01f), 1.0f, percent));
+    layout.add (std::make_unique<AudioParameterFloat> (ParameterID { "gain", 1 }, "Gain", NormalisableRange<float> (-24.0f, 6.0f, 0.1f), 0.0f,
+                                                       AudioParameterFloatAttributes().withStringFromValueFunction ([] (float v, int) { return String (v, 1) + " dB"; })));
+    return layout;
+}
+
+AmenProcessor::AmenProcessor()
+    : AudioProcessor (BusesProperties().withOutput ("Output", juce::AudioChannelSet::stereo(), true)),
+      apvts (*this, nullptr, "PARAMS", createLayout())
+{
+    pStyle = apvts.getRawParameterValue ("style");     pChaos = apvts.getRawParameterValue ("chaos");
+    pRolls = apvts.getRawParameterValue ("rolls");     pReverse = apvts.getRawParameterValue ("reverse");
+    pPhrase = apvts.getRawParameterValue ("phrase");   pSeed = apvts.getRawParameterValue ("seed");
+    pEvolve = apvts.getRawParameterValue ("evolve");   pPitch = apvts.getRawParameterValue ("pitch");
+    pGate = apvts.getRawParameterValue ("gate");       pGain = apvts.getRawParameterValue ("gain");
+
+    // A standalone app has no transport, so it free-runs from the start.
+    preview = wrapperType == wrapperType_Standalone;
+    loadDemo();
+}
+
+//==============================================================================
+amen::GenParams AmenProcessor::genParams() const
+{
+    amen::GenParams gp;
+    gp.style = (amen::Style) juce::jlimit (0, (int) amen::Style::Count - 1, juce::roundToInt (pStyle->load()));
+    gp.chaos = pChaos->load();
+    gp.rolls = pRolls->load();
+    gp.reverse = pReverse->load();
+    gp.phraseBars = kPhraseChoices[juce::jlimit (0, 3, juce::roundToInt (pPhrase->load()))];
+    gp.seed = juce::roundToInt (pSeed->load());
+    gp.evolve = pEvolve->load() > 0.5f;
+    return gp;
+}
+
+amen::PlayParams AmenProcessor::playParams() const
+{
+    amen::PlayParams pp;
+    pp.pitch = pPitch->load();
+    pp.gate = pGate->load();
+    pp.gain = juce::Decibels::decibelsToGain (pGain->load());
+    return pp;
+}
+
+void AmenProcessor::prepareToPlay (double sampleRate, int)
+{
+    hostRate = sampleRate;
+    engine.prepare (sampleRate);
+    previewPpq = 0.0;
+}
+
+bool AmenProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
+{
+    return layouts.getMainOutputChannelSet() == juce::AudioChannelSet::stereo();
+}
+
+void AmenProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi)
+{
+    juce::ScopedNoDenormals noDenormals;
+    midi.clear();
+    const int n = buffer.getNumSamples();
+
+    if (hasIncoming.load (std::memory_order_acquire))
+    {
+        const juce::SpinLock::ScopedTryLockType lock (loopLock);
+        if (lock.isLocked())
+        {
+            std::swap (current, incoming);
+            hasIncoming.store (false, std::memory_order_release);
+            engine.setLoop (current.get());
+        }
+    }
+
+    {
+        const auto scope = fifo.read (fifo.getNumReady());
+        scope.forEach ([this] (int i)
+        {
+            const Edit& e = edits[(size_t) i];
+            switch (e.type)
+            {
+                case Edit::SetStep:     engine.setStep (e.index, e.step); break;
+                case Edit::UnlockStep:  engine.unlockStep (e.index); break;
+                case Edit::UnlockAll:   engine.unlockAll(); break;
+                case Edit::SetKind:     engine.setKind (e.index, e.kind); break;
+            }
+        });
+    }
+
+    bool playing = false;
+    double ppq = 0.0, bpm = lastBpm.load (std::memory_order_relaxed);
+    if (auto* head = getPlayHead())
+    {
+        if (const auto pos = head->getPosition())
+        {
+            playing = pos->getIsPlaying();
+            if (const auto q = pos->getPpqPosition()) ppq = *q;
+            if (const auto b = pos->getBpm(); b && *b > 20.0) bpm = *b;
+        }
+    }
+    lastBpm.store (bpm, std::memory_order_relaxed);
+
+    if (! playing && preview.load (std::memory_order_relaxed))
+    {
+        playing = true;
+        ppq = previewPpq;
+        previewPpq += n * bpm / (60.0 * hostRate);
+    }
+    else
+    {
+        previewPpq = 0.0;
+    }
+
+    if (buffer.getNumChannels() < 2)
+    {
+        buffer.clear();
+        return;
+    }
+
+    engine.process (buffer.getWritePointer (0), buffer.getWritePointer (1), n, ppq, bpm, playing, genParams(), playParams());
+    for (int ch = 2; ch < buffer.getNumChannels(); ++ch)
+        buffer.clear (ch, 0, n);
+}
+
+//==============================================================================
+void AmenProcessor::pushEdit (const Edit& e)
+{
+    const auto scope = fifo.write (1);
+    if (scope.blockSize1 > 0)       edits[(size_t) scope.startIndex1] = e;
+    else if (scope.blockSize2 > 0)  edits[(size_t) scope.startIndex2] = e;
+}
+
+void AmenProcessor::editStep (int index, const amen::Step& s)
+{
+    Edit e; e.type = Edit::SetStep; e.index = index; e.step = s;
+    pushEdit (e);
+}
+
+void AmenProcessor::unlockStep (int index)
+{
+    Edit e; e.type = Edit::UnlockStep; e.index = index;
+    pushEdit (e);
+}
+
+void AmenProcessor::unlockAll()
+{
+    Edit e; e.type = Edit::UnlockAll;
+    pushEdit (e);
+}
+
+void AmenProcessor::setSliceKind (int slice, amen::Kind k)
+{
+    if (uiLoop == nullptr || slice < 0 || slice >= uiLoop->numSlices) return;
+    kindOverrides.resize ((size_t) uiLoop->numSlices, -1);
+    kindOverrides[(size_t) slice] = (int) k;
+    Edit e; e.type = Edit::SetKind; e.index = slice; e.kind = k;
+    pushEdit (e);
+}
+
+void AmenProcessor::publish (std::shared_ptr<amen::Loop> loop)
+{
+    uiLoop = loop;
+    const juce::SpinLock::ScopedLockType lock (loopLock);
+    incoming = std::move (loop);          // frees whatever the audio thread left parked here
+    hasIncoming.store (true, std::memory_order_release);
+}
+
+void AmenProcessor::reanalyse (bool keepKinds)
+{
+    auto loop = std::make_shared<amen::Loop>();
+    loop->L = srcL;
+    loop->R = srcR;
+    loop->rate = srcRate;
+    amen::analyse (*loop, barsSetting, gridSetting, snapSetting);
+
+    if (keepKinds && (int) kindOverrides.size() == loop->numSlices)
+    {
+        for (int i = 0; i < loop->numSlices; ++i)
+            if (kindOverrides[(size_t) i] >= 0)
+                loop->slices[(size_t) i].kind = (amen::Kind) juce::jlimit (0, 3, kindOverrides[(size_t) i]);
+    }
+    else
+    {
+        kindOverrides.assign ((size_t) loop->numSlices, -1);
+    }
+    publish (std::move (loop));
+}
+
+void AmenProcessor::loadDemo()
+{
+    amen::Loop demo;
+    amen::makeDemoBreak (demo);
+    srcL = std::move (demo.L);
+    srcR = std::move (demo.R);
+    srcRate = demo.rate;
+    loopFile = juce::File();
+    reanalyse (false);
+}
+
+bool AmenProcessor::loadFile (const juce::File& file)
+{
+    juce::AudioFormatManager formats;
+    formats.registerBasicFormats();
+    std::unique_ptr<juce::AudioFormatReader> reader (formats.createReaderFor (file));
+    if (reader == nullptr || reader->lengthInSamples < 256 || reader->sampleRate <= 0.0)
+        return false;
+    if ((double) reader->lengthInSamples / reader->sampleRate > 60.0)   // a loop, not a track
+        return false;
+
+    const int len = (int) reader->lengthInSamples;
+    juce::AudioBuffer<float> buf (2, len);
+    reader->read (&buf, 0, len, 0, true, true);
+    if (reader->numChannels < 2)
+        buf.copyFrom (1, 0, buf, 0, 0, len);
+
+    srcL.assign (buf.getReadPointer (0), buf.getReadPointer (0) + len);
+    srcR.assign (buf.getReadPointer (1), buf.getReadPointer (1) + len);
+    srcRate = reader->sampleRate;
+    loopFile = file;
+    missing.clear();
+    unlockAll();
+    reanalyse (false);
+    return true;
+}
+
+void AmenProcessor::setLoopSettings (int bars, int gridPerBar, bool snap)
+{
+    if (bars == barsSetting && gridPerBar == gridSetting && snap == snapSetting) return;
+    barsSetting = bars;
+    gridSetting = gridPerBar;
+    snapSetting = snap;
+    reanalyse (false);
+}
+
+juce::File AmenProcessor::renderPhraseToFile()
+{
+    const auto loop = uiLoop;
+    amen::Pattern pat;
+    if (loop == nullptr || loop->numSlices <= 0 || ! engine.snapshot (pat))
+        return {};
+
+    const double bpm = tempo();
+    const double rate = hostRate > 0.0 ? hostRate : 44100.0;
+    std::vector<float> L, R;
+    amen::renderPattern (*loop, pat, playParams(), rate, bpm, L, R);
+    if (L.empty()) return {};
+
+    const auto gp = genParams();
+    const auto name = juce::String ("Amen ") + amen::styleDef (gp.style).name + " " + juce::String (gp.seed) + " "
+                    + juce::String (juce::roundToInt (bpm)) + "bpm.wav";
+    const auto file = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile (name);
+    file.deleteFile();
+
+    std::unique_ptr<juce::OutputStream> stream = file.createOutputStream();
+    if (stream == nullptr) return {};
+    juce::WavAudioFormat wav;
+    auto writer = wav.createWriterFor (stream, juce::AudioFormatWriterOptions().withSampleRate (rate).withNumChannels (2).withBitsPerSample (24));
+    if (writer == nullptr) return {};
+
+    const float* channels[] = { L.data(), R.data() };
+    writer->writeFromFloatArrays (channels, 2, (int) L.size());
+    writer.reset();
+    return file;
+}
+
+//==============================================================================
+void AmenProcessor::applyPreset (int index)
+{
+    if (! juce::isPositiveAndBelow (index, kNumPresets)) return;
+    currentProgram = index;
+    const auto& p = kPresets[index];
+
+    const auto set = [this] (const char* id, float value)
+    {
+        if (auto* param = apvts.getParameter (id))
+            param->setValueNotifyingHost (param->convertTo0to1 (value));
+    };
+    int phraseIndex = 2;
+    for (int i = 0; i < 4; ++i) if (kPhraseChoices[i] == p.phraseBars) phraseIndex = i;
+
+    set ("style", (float) (int) p.style);
+    set ("chaos", p.chaos);
+    set ("rolls", p.rolls);
+    set ("reverse", p.reverse);
+    set ("phrase", (float) phraseIndex);
+    set ("seed", (float) presetSeed (index));
+    set ("evolve", p.evolve ? 1.0f : 0.0f);
+    set ("pitch", p.pitch);
+    set ("gate", p.gate);
+    unlockAll();
+}
+
+//==============================================================================
+void AmenProcessor::getStateInformation (juce::MemoryBlock& dest)
+{
+    juce::XmlElement root ("AMEN");
+    root.setAttribute ("version", 1);
+    root.setAttribute ("file", loopFile == juce::File() ? juce::String() : loopFile.getFullPathName());
+    root.setAttribute ("bars", barsSetting);
+    root.setAttribute ("grid", gridSetting);
+    root.setAttribute ("snap", snapSetting);
+    root.setAttribute ("dark", darkTheme);
+    root.setAttribute ("program", currentProgram);
+
+    juce::String kinds;
+    for (int k : kindOverrides) kinds << (k < 0 ? juce::String ("-") : juce::String (k));
+    root.setAttribute ("kinds", kinds);
+
+    if (auto params = apvts.copyState().createXml())
+        root.addChildElement (params.release());
+
+    amen::Pattern pat;
+    if (engine.snapshot (pat))
+    {
+        auto* locks = root.createNewChildElement ("LOCKS");
+        for (int i = 0; i < amen::kMaxSteps; ++i)
+        {
+            const auto& s = pat.steps[(size_t) i];
+            if (! s.locked) continue;
+            auto* e = locks->createNewChildElement ("S");
+            e->setAttribute ("i", i);          e->setAttribute ("sl", (int) s.slice);
+            e->setAttribute ("rp", (int) s.repeats); e->setAttribute ("rv", s.reverse);
+            e->setAttribute ("gt", s.gate);    e->setAttribute ("pt", s.pitch);
+            e->setAttribute ("pr", s.pitchRamp); e->setAttribute ("gn", s.gain);
+        }
+    }
+    copyXmlToBinary (root, dest);
+}
+
+void AmenProcessor::setStateInformation (const void* data, int size)
+{
+    const auto root = getXmlFromBinary (data, size);
+    if (root == nullptr || ! root->hasTagName ("AMEN")) return;
+
+    if (auto* params = root->getChildByName (apvts.state.getType()))
+        apvts.replaceState (juce::ValueTree::fromXml (*params));
+
+    barsSetting = juce::jlimit (0, 8, root->getIntAttribute ("bars", 0));
+    gridSetting = root->getIntAttribute ("grid", 16);
+    if (gridSetting != 8 && gridSetting != 16 && gridSetting != 32) gridSetting = 16;
+    snapSetting = root->getBoolAttribute ("snap", true);
+    darkTheme = root->getBoolAttribute ("dark", true);
+    currentProgram = juce::jlimit (0, kNumPresets - 1, root->getIntAttribute ("program", currentProgram));
+
+    const auto kinds = root->getStringAttribute ("kinds");
+    kindOverrides.clear();
+    for (int i = 0; i < kinds.length(); ++i)
+        kindOverrides.push_back (kinds[i] == '-' ? -1 : juce::jlimit (0, 3, (int) (kinds[i] - '0')));
+
+    const auto path = root->getStringAttribute ("file");
+    missing.clear();
+    bool loaded = false;
+    if (path.isNotEmpty())
+    {
+        const auto savedKinds = kindOverrides;
+        loaded = loadFile (juce::File (path));          // clears kinds and locks
+        if (loaded) { kindOverrides = savedKinds; reanalyse (true); }
+        else        missing = juce::File (path).getFileName();
+    }
+    if (! loaded)
+    {
+        const auto savedKinds = kindOverrides;
+        loadDemo();
+        if (path.isEmpty()) { kindOverrides = savedKinds; reanalyse (true); }
+    }
+
+    unlockAll();
+    if (auto* locks = root->getChildByName ("LOCKS"))
+    {
+        for (auto* e : locks->getChildWithTagNameIterator ("S"))
+        {
+            amen::Step s;
+            s.slice = (int16_t) juce::jlimit (amen::kCut, amen::kMaxSlices - 1, e->getIntAttribute ("sl", amen::kTie));
+            s.repeats = (uint8_t) juce::jlimit (1, 8, e->getIntAttribute ("rp", 1));
+            s.reverse = e->getBoolAttribute ("rv", false);
+            s.gate = (float) juce::jlimit (0.05, 1.0, e->getDoubleAttribute ("gt", 1.0));
+            s.pitch = (float) juce::jlimit (-24.0, 24.0, e->getDoubleAttribute ("pt", 0.0));
+            s.pitchRamp = (float) juce::jlimit (-12.0, 12.0, e->getDoubleAttribute ("pr", 0.0));
+            s.gain = (float) juce::jlimit (0.0, 2.0, e->getDoubleAttribute ("gn", 1.0));
+            editStep (e->getIntAttribute ("i", -1), s);
+        }
+    }
+}
+
+juce::AudioProcessorEditor* AmenProcessor::createEditor() { return new AmenEditor (*this); }
+
+juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter() { return new AmenProcessor(); }
