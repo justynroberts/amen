@@ -1,6 +1,6 @@
 // Amen! core engine. No JUCE in here, so it can be tested headless.
 //
-//   Loop      a loaded break, sliced and classified (kick / snare / hat / ghost)
+//   Loop      a loaded break, sliced where its hits are and classified (kick / snare / hat / ghost)
 //   Pattern   up to 8 bars of 16th steps, each step retriggers one slice
 //   generate  rule-based DnB edit generator (anchors, fills, phrasing, rolls, reverses)
 //   Engine    host-synced player that regenerates the pattern when it needs to
@@ -29,6 +29,9 @@ enum class Style : int { Amen = 0, Jungle, TwoStep, Roller, Liquid, Neuro, HalfT
 struct Slice
 {
     int start = 0, end = 0;
+    int playEnd = 0;           // where the audio stops belonging to this hit's place in the pattern
+    int slot = 0;              // position on the slice grid
+    float decay = 0;           // how fast the tail dies away, per source sample
     Kind kind = Kind::Ghost;
     float energy = 0, low = 0, mid = 0, high = 0;
 };
@@ -43,6 +46,7 @@ struct Step
     float pitch = 0.0f;        // semitones
     float pitchRamp = 0.0f;    // semitones added per repeat
     float gain = 1.0f;
+    float shift = 0.0f;        // timing feel: how early or late it plays, in steps
 };
 
 struct Pattern
@@ -56,12 +60,17 @@ struct Loop
     std::vector<float> L, R;
     double rate = 44100.0;
     int bars = 1;
+    int begin = 0;             // the bars start here ...
+    double used = 0;           // ... and last this many samples (0 = the whole file)
+    int slots = 16;            // slice grid positions in the loop
     int numSlices = 0;
     std::array<Slice, kMaxSlices> slices {};
+    std::array<float, kMaxSteps> groove {};   // timing of each 16th against the grid, in steps
 
     int length() const { return (int) L.size(); }
-    double bpm() const { return length() > 0 ? bars * 240.0 * rate / length() : 0.0; }
-    double samplesPer16th() const { return length() / (bars * 16.0); }
+    double bpm() const { return length() > 0 ? bars * 240.0 * rate / span() : 0.0; }
+    double span() const { return used > 0 ? used : (double) length(); }
+    double samplesPer16th() const { return span() / (bars * 16.0); }
 };
 
 struct GenParams
@@ -105,17 +114,229 @@ struct Rng
 //==============================================================================
 // Analysis: runs off the audio thread.
 
-inline int guessBars (double seconds)
+constexpr float kQuietest = 0.10f, kMask = 0.8f;   // hit detection, against the biggest hit
+
+struct Hit { int at = 0; float strength = 0; };
+
+// Three bands, each from its own two-pole filter so a kick's fundamental does not leak
+// into the mid band: below 150 Hz, 250 Hz to 4 kHz, above 4 kHz.
+struct Bands
 {
-    int best = 1;
-    double bestDist = 1.0e9;
+    std::vector<float> lo, md, hi;
+
+    explicit Bands (const Loop& lp)
+    {
+        const size_t len = lp.L.size();
+        lo.resize (len);  md.resize (len);  hi.resize (len);
+        const auto coeff = [&] (float hz) { return 1.0f - std::exp (-6.2831853f * hz / (float) lp.rate); };
+        const float aLo = coeff (150.0f), aMid = coeff (250.0f), aHi = coeff (4000.0f);
+        float l1 = 0, l2 = 0, m1 = 0, m2 = 0, m3 = 0, m4 = 0, h1 = 0, h2 = 0;
+        for (size_t i = 0; i < len; ++i)
+        {
+            const float x = 0.5f * (lp.L[i] + lp.R[i]);
+            l1 += aLo * (x - l1);  l2 += aLo * (l1 - l2);
+            m1 += aMid * (x - m1);            const float hpA = x - m1;
+            m2 += aMid * (hpA - m2);          const float hpB = hpA - m2;
+            m3 += aHi * (hpB - m3);  m4 += aHi * (m3 - m4);
+            h1 += aHi * (x - h1);             const float hA = x - h1;
+            h2 += aHi * (hA - h2);
+            lo[i] = l2;  md[i] = m4;  hi[i] = hA - h2;
+        }
+    }
+};
+
+// Every hit in the file. Works on the rise in level (in decibels) of each band, so a quiet hat
+// or ghost snare counts even when it lands on the tail of something louder.
+inline std::vector<Hit> findHits (const Loop& lp, const Bands& bands)
+{
+    std::vector<Hit> hits;
+    const int len = lp.length();
+    const int hop = std::max (8, (int) (lp.rate / 700.0));
+    const int frames = len / hop;
+    if (frames < 8) return hits;
+
+    // The band that jumps most counts in full and the others a little, so a hat that only shows
+    // up in the top band is not outscored by the wobble in a kick.
+    std::vector<float> flux ((size_t) frames, 0.0f), strongest ((size_t) frames, 0.0f);
+    const std::vector<float>* src[] = { &bands.lo, &bands.md, &bands.hi };
+    const float weight[] = { 0.8f, 1.0f, 1.0f };
+    const int back[] = { 6, 3, 3 };       // the low band rises slowly
+    for (int b = 0; b < 3; ++b)
+    {
+        std::vector<float> e ((size_t) frames);
+        float top = 1.0e-12f;
+        for (int f = 0; f < frames; ++f)
+        {
+            double acc = 0;
+            for (int i = f * hop; i < (f + 1) * hop; ++i) acc += (double) (*src[b])[(size_t) i] * (*src[b])[(size_t) i];
+            e[(size_t) f] = (float) (acc / hop);
+        }
+        // Two-frame smoothing for the upper bands, more for the lows, whose cycles are longer than a frame.
+        const int smooth = b == 0 ? 6 : 2;
+        std::vector<float> sm ((size_t) frames);
+        double run = 0;
+        for (int f = 0; f < frames; ++f)
+        {
+            run += e[(size_t) f];
+            if (f >= smooth) run -= e[(size_t) (f - smooth)];
+            sm[(size_t) f] = (float) (std::max (0.0, run) / smooth);
+            top = std::max (top, sm[(size_t) f]);
+        }
+        const float floorE = top * 3.0e-4f;    // 35 dB under the loudest hit in this band
+        for (int f = 0; f < frames; ++f)
+        {
+            const float now = sm[(size_t) f], was = f >= back[b] ? sm[(size_t) (f - back[b])] : 0.0f;
+            const float rise = std::log ((now + floorE) / (was + floorE));
+            // Loud hits count for more, but only gently.
+            if (rise <= 0) continue;
+            const float v = weight[b] * rise * std::pow (std::min (1.0f, now / top), 0.25f);
+            flux[(size_t) f] += 0.25f * v;
+            strongest[(size_t) f] = std::max (strongest[(size_t) f], v);
+        }
+    }
+
+    float maxFlux = 1.0e-9f;
+    for (int f = 0; f < frames; ++f)
+    {
+        flux[(size_t) f] += 0.75f * strongest[(size_t) f];
+        maxFlux = std::max (maxFlux, flux[(size_t) f]);
+    }
+
+    const int apart = std::max (2, (int) (0.028 * lp.rate / hop));
+    const int around = std::max (4, (int) (0.12 * lp.rate / hop));
+    for (int f = 0; f < frames; ++f)
+    {
+        const float v = flux[(size_t) f];
+        if (v < kQuietest * maxFlux) continue;
+        bool peak = true;
+        for (int k = std::max (0, f - apart); k <= std::min (frames - 1, f + apart) && peak; ++k)
+            peak = k < f ? flux[(size_t) k] < v : flux[(size_t) k] <= v;
+        if (! peak) continue;
+        double mean = 0;
+        int cnt = 0;
+        for (int k = std::max (0, f - around); k <= std::min (frames - 1, f + around); ++k) { mean += flux[(size_t) k]; ++cnt; }
+        if (v < 2.2 * mean / cnt) continue;
+
+        // Just after a loud hit, only another solid one counts: the rest is that hit's own body.
+        if (! hits.empty())
+        {
+            const double since = (f * hop - hits.back().at) / lp.rate;
+            if (v < kMask * maxFlux * hits.back().strength * std::exp (-std::max (0.0, since - 0.03) / 0.04)) continue;
+        }
+
+        // Walk back to where the sound starts to rise, sample by sample.
+        const int to = std::min (len, (f + 1) * hop), from = std::max (0, to - (int) (0.016 * lp.rate));
+        const auto level = [&] (int i) { return std::abs (bands.lo[(size_t) i]) * 0.5f + std::abs (bands.md[(size_t) i]) + std::abs (bands.hi[(size_t) i]); };
+        const int quiet = std::max (1, (to - from) / 4);
+        float base = 0, high = 0;
+        for (int i = from; i < from + quiet; ++i) base = std::max (base, level (i));
+        for (int i = from; i < to; ++i)           high = std::max (high, level (i));
+        int at = std::max (0, (f - 2) * hop);
+        if (high > base * 1.3f)
+            for (int i = from; i < to; ++i)
+                if (level (i) > base + 0.15f * (high - base)) { at = i; break; }
+        // A little run-up, so the player's fade-in does not blunt the attack.
+        at = std::max (0, at - (int) (0.0018 * lp.rate));
+        if (hits.empty() || at > hits.back().at) hits.push_back ({ at, v / maxFlux });
+    }
+    return hits;
+}
+
+// How well the hits sit on a 16th grid: 1 is spot on, 0 is what random hits would score. Without
+// that correction the finest grid always wins, because everything is close to some line of it.
+inline double gridFit (const std::vector<Hit>& hits, double begin, double per16, double end, double rate)
+{
+    constexpr double loose = 13.0;    // ms, a human drummer's looseness
+    double sum = 0, total = 1.0e-9;
+    for (const auto& h : hits)
+    {
+        if (h.at < begin - 0.02 * rate || h.at > end) continue;
+        const double x = (h.at - begin) / per16;
+        const double ms = (x - std::round (x)) * per16 / rate * 1000.0;
+        sum += h.strength * std::exp (-(ms * ms) / (2.0 * loose * loose));
+        total += h.strength;
+    }
+    const double per16ms = per16 / rate * 1000.0;
+    const double luck = std::min (0.95, loose * 2.5066 / per16ms * std::erf (per16ms / (2.0 * 1.41421 * loose)));
+    return (sum / total - luck) / (1.0 - luck);
+}
+
+// Where the bars are. Most loops are trimmed to a whole number of bars, but some have silence
+// in front, a tail behind or a few extra beats, and those are measured from the hits instead.
+// hostBpm and namedBpm (from the file) settle "2 bars at 87 or 4 at 174?"; 0 = not known.
+inline void findBars (Loop& lp, const std::vector<Hit>& hits, int barsRequested, double hostBpm, double namedBpm)
+{
+    const double len = lp.length(), rate = lp.rate;
+    const auto bpmOf = [&] (double used, int b) { return b * 240.0 * rate / used; };
+    const auto taste = [&] (double bpm)
+    {
+        double d = 0.5 * std::abs (std::log2 (bpm / 118.0));
+        if (bpm > 190.0) d += 3.0 * std::log2 (bpm / 190.0);
+        if (bpm < 68.0)  d += 3.0 * std::log2 (68.0 / bpm);
+        if (hostBpm > 20.0)  d += std::abs (std::log2 (bpm / hostBpm));
+        if (namedBpm > 20.0) d += 4.0 * std::abs (std::log2 (bpm / namedBpm));
+        return d;
+    };
+
+    double bestTrim = -1.0e9, trimFit = 0;
+    lp.begin = 0;
+    lp.used = len;
+    lp.bars = barsRequested > 0 ? std::min (barsRequested, kMaxBars) : 1;
     for (int b : { 1, 2, 4, 8 })
     {
-        const double bpm = b * 240.0 / std::max (0.01, seconds);
-        const double d = std::abs (std::log2 (bpm / 140.0));
-        if (d < bestDist) { bestDist = d; best = b; }
+        if (barsRequested > 0) b = lp.bars;
+        const double fit = gridFit (hits, 0, len / (b * 16), len, rate);
+        const double score = fit - 0.4 * taste (bpmOf (len, b));
+        if (score > bestTrim) { bestTrim = score; trimFit = fit; lp.bars = b; }
+        if (barsRequested > 0) break;
     }
-    return best;
+    const double trimBpm = bpmOf (len, lp.bars);
+    const bool nameAgrees = namedBpm <= 20.0 || std::abs (trimBpm / namedBpm - 1.0) < 0.012;
+    if (hits.size() < 6 || (nameAgrees && (namedBpm > 20.0 || trimFit > 0.55))) return;
+
+    // Not trimmed: try every tempo from the first solid hit.
+    int first = hits.front().at;
+    for (const auto& h : hits) if (h.strength > 0.3f) { first = h.at; break; }
+    double best = -1.0e9, bestFit = 0, bestPer16 = 0;
+    int bestBars = 0;
+    for (double bpm = 60.0; bpm <= 200.0; bpm += 0.1)
+    {
+        const double per16 = 15.0 / bpm * rate;
+        const double have = (len - first) / (per16 * 16.0) + 0.06;    // a clipped last tail is fine
+        int b = 0;
+        if (barsRequested > 0) b = have >= lp.bars ? lp.bars : 0;
+        else for (int c : { 1, 2, 4, 8 }) if (have >= c) b = c;
+        if (b == 0) continue;
+        const double fit = gridFit (hits, first, per16, first + b * 16 * per16, rate);
+        const double cover = std::min (1.0, b / have);
+        const double score = fit + 0.15 * cover - 0.25 * taste (bpm);
+        if (score > best) { best = score; bestFit = fit; bestPer16 = per16; bestBars = b; }
+    }
+    if (bestBars == 0 || bestFit < 0.5 || bestFit < trimFit + 0.2) return;
+
+    // Nearly the whole file after all, or a triplet feel posing as another tempo: it was trimmed.
+    const double share = bestPer16 * 16.0 * bestBars / len;
+    if (std::abs (share - 1.0) < 0.012 || std::abs (share - 2.0 / 3.0) < 0.008 || std::abs (share - 4.0 / 3.0) < 0.016) return;
+
+    // Straight-line fit through the hits for the exact tempo.
+    double sw = 0, sx = 0, sy = 0, sxx = 0, sxy = 0;
+    for (const auto& h : hits)
+    {
+        const double x = std::round ((h.at - first) / bestPer16);
+        if (x < 0 || x > bestBars * 16) continue;
+        if (std::abs ((h.at - first) - x * bestPer16) > 0.2 * bestPer16) continue;
+        const double w = h.strength, y = h.at - first;
+        sw += w; sx += w * x; sy += w * y; sxx += w * x * x; sxy += w * x * y;
+    }
+    const double det = sw * sxx - sx * sx;
+    if (det > 1.0e-9)
+    {
+        const double slope = (sw * sxy - sx * sy) / det;
+        if (std::abs (slope / bestPer16 - 1.0) < 0.01) bestPer16 = slope;
+    }
+    lp.begin = first;
+    lp.bars = bestBars;
+    lp.used = bestPer16 * 16.0 * bestBars;
 }
 
 inline void classify (Loop& lp)
@@ -165,94 +386,117 @@ inline void classify (Loop& lp)
     }
 }
 
-// barsRequested 0 = guess. gridPerBar is 8, 16 or 32.
-inline void analyse (Loop& lp, int barsRequested, int gridPerBar, bool snap)
+// barsRequested 0 = work it out. gridPerBar is 8, 16 or 32. With `atHits` there is one slice per
+// hit; without it the loop is cut into equal pieces.
+inline void analyse (Loop& lp, int barsRequested, int gridPerBar, bool atHits, double hostBpm = 0, double namedBpm = 0)
 {
     const int len = lp.length();
     lp.numSlices = 0;
+    lp.begin = 0;
+    lp.used = 0;
+    lp.groove.fill (0.0f);
     if (len < 256) return;
     if (lp.R.size() != lp.L.size()) lp.R = lp.L;
 
-    lp.bars = barsRequested > 0 ? std::min (barsRequested, kMaxBars) : guessBars (len / lp.rate);
-    const int n = std::clamp (lp.bars * gridPerBar, 1, kMaxSlices);
+    const Bands bands (lp);
+    const auto hits = findHits (lp, bands);
+    findBars (lp, hits, barsRequested, hostBpm, namedBpm);
 
-    // Three bands, each from its own two-pole filter so a kick's fundamental does not leak
-    // into the mid band: below 150 Hz, 250 Hz to 4 kHz, above 4 kHz.
-    std::vector<float> lo ((size_t) len), md ((size_t) len), hi ((size_t) len);
-    const auto coeff = [&] (float hz) { return 1.0f - std::exp (-6.2831853f * hz / (float) lp.rate); };
-    const float aLo = coeff (150.0f), aMid = coeff (250.0f), aHi = coeff (4000.0f);
-    float l1 = 0, l2 = 0, m1 = 0, m2 = 0, m3 = 0, m4 = 0, h1 = 0, h2 = 0;
-    for (int i = 0; i < len; ++i)
-    {
-        const float x = 0.5f * (lp.L[(size_t) i] + lp.R[(size_t) i]);
-        l1 += aLo * (x - l1);  l2 += aLo * (l1 - l2);
-        m1 += aMid * (x - m1);            const float hpA = x - m1;
-        m2 += aMid * (hpA - m2);          const float hpB = hpA - m2;
-        m3 += aHi * (hpB - m3);  m4 += aHi * (m3 - m4);
-        h1 += aHi * (x - h1);             const float hA = x - h1;
-        h2 += aHi * (hA - h2);
-        lo[(size_t) i] = l2;  md[(size_t) i] = m4;  hi[(size_t) i] = hA - h2;
-    }
+    lp.slots = std::clamp (lp.bars * gridPerBar, 1, kMaxSlices);
+    const double slotLen = lp.span() / lp.slots;
+    const int loopEnd = std::min (len, (int) std::lround (lp.begin + lp.span()));
 
-    // Onset strength per frame.
-    const int hop = std::max (16, (int) (lp.rate / 700.0));
-    const int frames = len / hop;
-    std::vector<float> env ((size_t) std::max (1, frames)), onset ((size_t) std::max (1, frames));
-    float maxOnset = 1.0e-9f;
-    for (int f = 0; f < frames; ++f)
+    // One hit per grid position, the strongest if two land on the same one. A hit that loses
+    // out stays inside the slice before it, so nothing goes missing.
+    std::vector<Hit> bySlot ((size_t) lp.slots, Hit { -1, 0.0f });
+    bySlot[0] = { lp.begin, 1.0f };
+    if (atHits)
     {
-        double acc = 0;
-        for (int i = f * hop; i < (f + 1) * hop; ++i)
-            acc += lo[(size_t) i] * lo[(size_t) i] + md[(size_t) i] * md[(size_t) i] + 2.0f * hi[(size_t) i] * hi[(size_t) i];
-        env[(size_t) f] = (float) std::sqrt (acc / hop);
-        onset[(size_t) f] = f >= 2 ? std::max (0.0f, env[(size_t) f] - env[(size_t) (f - 2)]) : env[(size_t) f];
-        maxOnset = std::max (maxOnset, onset[(size_t) f]);
-    }
-
-    // Slice starts: equal grid, optionally pulled onto the nearest transient.
-    const double gridLen = (double) len / n;
-    const int minLen = std::max (32, (int) (gridLen * 0.25));
-    int prev = 0;
-    lp.slices[0].start = 0;
-    for (int i = 1; i < n; ++i)
-    {
-        int start = (int) std::lround (i * gridLen);
-        if (snap && frames > 4)
+        for (const auto& h : hits)
         {
-            const int gf = start / hop;
-            const int w = std::max (1, (int) (gridLen * 0.3 / hop));
-            int bestF = -1;
-            float bestScore = 0.12f * maxOnset;
-            for (int f = std::max (2, gf - w); f <= std::min (frames - 1, gf + w); ++f)
-            {
-                const float score = onset[(size_t) f] * (1.0f - 0.5f * (float) std::abs (f - gf) / (float) w);
-                if (score > bestScore) { bestScore = score; bestF = f; }
-            }
-            if (bestF >= 0) start = (bestF - 2) * hop;
+            const int slot = (int) std::lround ((h.at - lp.begin) / slotLen);
+            if (slot < 1 || slot >= lp.slots || h.at >= loopEnd - 64) continue;
+            auto& have = bySlot[(size_t) slot];
+            if (have.at < 0 || h.strength > have.strength) have = h;
         }
-        start = std::clamp (start, prev + minLen, len - minLen * (n - i));
-        lp.slices[(size_t) i].start = start;
-        prev = start;
+        int found = 0;
+        for (const auto& h : bySlot) found += h.at >= 0;
+        if (found < lp.bars * 2) atHits = false;       // a pad, or too washed out: nothing to go on
     }
+    if (! atHits)
+        for (int i = 1; i < lp.slots; ++i)
+            bySlot[(size_t) i] = { std::min (loopEnd - 1, (int) std::lround (lp.begin + i * slotLen)), 0.0f };
 
+    int n = 0;
+    for (int i = 0; i < lp.slots; ++i)
+    {
+        const int at = bySlot[(size_t) i].at;
+        if (at < 0 || (n > 0 && at < lp.slices[(size_t) (n - 1)].start + 32)) continue;
+        auto& s = lp.slices[(size_t) n++];
+        s = Slice();
+        s.start = at;
+        s.slot = i;
+    }
+    lp.numSlices = n;
+
+    const auto onStep = [&] (int slot) { return (long) slot * lp.bars * 16 % lp.slots == 0; };
     const int window = (int) (0.07 * lp.rate);
     for (int i = 0; i < n; ++i)
     {
         auto& s = lp.slices[(size_t) i];
-        s.end = i + 1 < n ? lp.slices[(size_t) (i + 1)].start : len;
+        s.end = i + 1 < n ? lp.slices[(size_t) (i + 1)].start : loopEnd;
+        // The pattern moves in 16ths. A hit between two of them plays as part of the one before.
+        int j = i + 1;
+        if (onStep (s.slot)) while (j < n && ! onStep (lp.slices[(size_t) j].slot)) ++j;
+        s.playEnd = j < n ? lp.slices[(size_t) j].start : loopEnd;
+
         const int w = std::max (1, std::min (window, s.end - s.start));
         double a = 0, b = 0, c = 0;
-        for (int k = s.start; k < s.start + w; ++k)
+        for (int k = s.start; k < std::min (len, s.start + w); ++k)
         {
-            a += lo[(size_t) k] * lo[(size_t) k];
-            b += md[(size_t) k] * md[(size_t) k];
-            c += hi[(size_t) k] * hi[(size_t) k];
+            a += bands.lo[(size_t) k] * bands.lo[(size_t) k];
+            b += bands.md[(size_t) k] * bands.md[(size_t) k];
+            c += bands.hi[(size_t) k] * bands.hi[(size_t) k];
         }
         s.low = (float) (a / w);  s.mid = (float) (b / w);  s.high = (float) (c / w);
         s.energy = s.low + s.mid + s.high;
+
+        // How fast the second half dies away, for holding the hit longer than it was recorded.
+        const int q = (s.playEnd - s.start) / 4;
+        double e3 = 1.0e-12, e4 = 1.0e-12;
+        for (int k = 0; k < q; ++k)
+        {
+            const double x = lp.L[(size_t) (s.start + 2 * q + k)], y = lp.L[(size_t) (s.start + 3 * q + k)];
+            e3 += x * x;  e4 += y * y;
+        }
+        const double slowest = 0.693 / (0.12 * lp.rate);
+        s.decay = (float) std::clamp (q > 0 ? 0.5 * std::log (e3 / e4) / q : slowest, slowest, slowest * 8.0);
     }
 
-    lp.numSlices = n;
+    // The timing feel. A step with no hit of its own borrows the usual timing of steps like it.
+    if (atHits)
+    {
+        const double per16 = lp.samplesPer16th();
+        const int steps = std::min (kMaxSteps, lp.bars * 16);
+        std::vector<float> usual[2];
+        std::array<bool, kMaxSteps> known {};
+        for (int i = 0; i < n; ++i)
+        {
+            const auto& s = lp.slices[(size_t) i];
+            if (! onStep (s.slot)) continue;
+            const int step = (int) ((long) s.slot * lp.bars * 16 / lp.slots);
+            if (step <= 0 || step >= steps) continue;
+            const float g = (float) std::clamp ((s.start - lp.begin) / per16 - step, -0.5, 0.5);
+            lp.groove[(size_t) step] = g;
+            known[(size_t) step] = true;
+            usual[step & 1].push_back (g);
+        }
+        for (auto& u : usual) std::sort (u.begin(), u.end());
+        for (int i = 1; i < steps; ++i)
+            if (! known[(size_t) i] && ! usual[i & 1].empty())
+                lp.groove[(size_t) i] = usual[i & 1][usual[i & 1].size() / 2];
+    }
+
     classify (lp);
 }
 
@@ -330,12 +574,17 @@ struct Pools
     }
 };
 
+// The slice that starts on this step of the original loop, or a tie if the previous hit is still ringing.
 inline int homeSlice (const Loop& lp, int bar, int step)
 {
     const int q = (bar % lp.bars) * 16 + step;
     const int denom = lp.bars * 16;
-    const long num = (long) q * lp.numSlices;
-    return num % denom == 0 ? (int) (num / denom) : kTie;
+    const long num = (long) q * lp.slots;
+    if (num % denom != 0) return kTie;
+    const int slot = (int) (num / denom);
+    for (int i = 0; i < lp.numSlices && lp.slices[(size_t) i].slot <= slot; ++i)
+        if (lp.slices[(size_t) i].slot == slot) return i;
+    return kTie;
 }
 
 // How heavily a bar gets edited: quiet at the top of the phrase, biggest in the last bar.
@@ -379,6 +628,7 @@ inline void generate (Pattern& pat, const Loop& lp, const GenParams& gp, uint32_
                 Step st;
                 const int h = homeSlice (lp, b, s);
                 st.slice = (int16_t) h;
+                st.shift = b + s == 0 ? 0.0f : lp.groove[(size_t) (b * 16 + s)];
 
                 if (def.templated)
                 {
@@ -534,10 +784,12 @@ inline void generate (Pattern& pat, const Loop& lp, const GenParams& gp, uint32_
                     Step st;
                     st.slice = (int16_t) src;
                     st.reverse = true;
+                    st.shift = row[(size_t) pos].shift;
                     if (pos >= 2 && ! isProtected (pos - 1) && r.chance (0.5f))
                     {
                         // Two steps long, at half speed, so it covers the same audio.
                         st.pitch = -12.0f;
+                        st.shift = row[(size_t) (pos - 1)].shift;
                         row[(size_t) (pos - 1)] = st;
                         row[(size_t) pos] = Step();
                     }
@@ -556,12 +808,28 @@ inline void generate (Pattern& pat, const Loop& lp, const GenParams& gp, uint32_
     for (int i = 0; i < kMaxSteps; ++i)
         if (pat.steps[(size_t) i].locked)
             out.steps[(size_t) i] = pat.steps[(size_t) i];
+    out.steps[0].shift = 0.0f;   // the phrase always starts on the beat
 
     pat = out;
 }
 
 //==============================================================================
 // Playback
+
+// Finds which step is sounding at `p` (in steps from the start of the phrase) once each step's
+// timing is taken into account, and which retrigger inside it.
+inline void locate (const Pattern& pat, double p, int& idx, int& sub)
+{
+    const auto shiftOf = [&] (int i) { return i > 0 && i < pat.numSteps ? (double) pat.steps[(size_t) i].shift : 0.0; };
+    int i = std::clamp ((int) std::floor (p), 0, pat.numSteps - 1);
+    if (i + 1 < pat.numSteps && p >= i + 1 + shiftOf (i + 1)) ++i;
+    else if (i > 0 && p < i + shiftOf (i))                    --i;
+    const Step& st = pat.steps[(size_t) i];
+    const int reps = st.slice >= 0 ? std::max (1, (int) st.repeats) : 1;
+    const double at = i + shiftOf (i), len = i + 1 + shiftOf (i + 1) - at;
+    idx = i;
+    sub = reps > 1 ? std::clamp ((int) ((p - at) / len * reps), 0, reps - 1) : 0;
+}
 
 class Player
 {
@@ -576,7 +844,7 @@ public:
     }
 
     void reset()       { for (auto& v : voices) v.active = false; }
-    void releaseAll()  { for (auto& v : voices) if (v.active) v.remaining = std::min (v.remaining, fade); }
+    void releaseAll()  { for (auto& v : voices) if (v.active) { if (v.wait > 0) v.active = false; v.remaining = std::min (v.remaining, fade); } }
 
     // Returns the slice that was triggered, or -1.
     int trigger (const Loop& lp, const Pattern& pat, int idx, int sub, double stepSamples, const PlayParams& pp)
@@ -597,11 +865,18 @@ public:
         const double semis = (double) pp.pitch + st.pitch + st.pitchRamp * sub;
         const double inc = lp.rate / rate * std::pow (2.0, semis / 12.0);
 
-        double hostLen = stepSamples * span / reps;
-        const double srcAvail = st.reverse ? (double) (sl.end - sl.start)
-                                           : std::min (lp.samplesPer16th() * span / reps, (double) (lp.length() - sl.start));
-        hostLen = std::min (hostLen, srcAvail / inc);
+        const int next = idx + span;
+        const double nextShift = next < pat.numSteps ? pat.steps[(size_t) next].shift : 0.0;
+        double hostLen = stepSamples * std::max (0.05, span + nextShift - (idx > 0 ? st.shift : 0.0f)) / reps;
         const float gate = std::clamp (st.gate * pp.gate, 0.05f, 1.0f);
+        const double avail = std::max (4.0, (double) (std::min (sl.playEnd, lp.length()) - sl.start));
+        double wait = 0;
+        if (st.reverse)
+        {
+            // Too little audio to fill the gap: start later, so the swell still ends on the next hit.
+            wait = std::max (0.0, hostLen - avail / inc);
+            hostLen -= wait;
+        }
         hostLen *= gate;
         if (hostLen < 4.0) return st.slice;
         if (! st.reverse && gate >= 1.0f) hostLen += fade;   // overlap into the next hit's fade-in
@@ -618,6 +893,13 @@ public:
         v->gain = st.gain;
         v->inc = st.reverse ? -inc : inc;
         v->pos = st.reverse ? std::min ((double) lp.length() - 2.0, sl.start + hostLen * inc - 1.0) : (double) sl.start;
+        v->wait = (int) wait;
+        v->travelled = 0;
+        // If the hit has to last longer than the audio there is, its tail bounces back and forth and fades.
+        v->hi = sl.start + avail + fade * inc;
+        v->lo = std::max (sl.start + avail * 0.5, sl.start + avail - 0.05 * lp.rate);
+        v->decay = sl.decay;
+        v->inTail = false;
         return st.slice;
     }
 
@@ -629,20 +911,35 @@ public:
         for (auto& v : voices)
         {
             if (! v.active) continue;
+            if (v.wait > 0) { --v.wait; continue; }
             const float env = std::min (1.0f, (float) v.age / (float) attack) * std::min (1.0f, (float) v.remaining / (float) fade);
             const int i = (int) std::floor (v.pos);
             const float f = (float) (v.pos - i);
-            const float g = v.gain * env;
+            float g = v.gain * env;
+            if (v.inTail) g *= (float) std::exp (-v.decay * std::max (0.0, v.travelled - (v.pos - v.lo)));
             outL += g * hermite (L, len, i, f);
             outR += g * hermite (R, len, i, f);
             v.pos += v.inc;
+            if (v.inTail) v.travelled += std::abs (v.inc);
+            if (v.inc > 0 && v.pos >= v.hi)
+            {
+                if (! v.inTail) { v.inTail = true; v.travelled = v.pos - v.lo; }
+                v.pos = 2.0 * v.hi - v.pos;
+                v.inc = -v.inc;
+            }
+            else if (v.inTail && v.inc < 0 && v.pos <= v.lo)
+            {
+                v.pos = 2.0 * v.lo - v.pos;
+                v.inc = -v.inc;
+            }
             ++v.age;
             if (--v.remaining <= 0) v.active = false;
         }
     }
 
 private:
-    struct Voice { bool active = false; double pos = 0, inc = 1; int remaining = 0, age = 0; float gain = 1; };
+    struct Voice { bool active = false; double pos = 0, inc = 1; int remaining = 0, age = 0, wait = 0; float gain = 1;
+                   bool inTail = false; double lo = 0, hi = 0, decay = 0, travelled = 0; };
 
     static float at (const float* d, int len, int i) { return i >= 0 && i < len ? d[i] : 0.0f; }
     static float hermite (const float* d, int len, int i, float f)
@@ -676,11 +973,8 @@ inline void renderPattern (const Loop& lp, const Pattern& pat, const PlayParams&
     int64_t lastKey = -1;
     for (int i = 0; i < total; ++i)
     {
-        const double p = i / stepSamples;
-        const int idx = std::min (pat.numSteps - 1, (int) p);
-        const Step& st = pat.steps[(size_t) idx];
-        const int reps = st.slice >= 0 ? std::max (1, (int) st.repeats) : 1;
-        const int sub = reps > 1 ? std::min (reps - 1, (int) ((p - idx) * reps)) : 0;
+        int idx = 0, sub = 0;
+        locate (pat, i / stepSamples, idx, sub);
         const int64_t key = (int64_t) idx * 64 + sub;
         if (key != lastKey) { lastKey = key; player.trigger (lp, pat, idx, sub, stepSamples, pp); }
         float l = 0, r = 0;
@@ -775,12 +1069,10 @@ public:
                 if (v != lastVariation) regenerate (gp, v);
                 uiStep.store ((int) (gi - floorDiv (gi, phraseSteps) * phraseSteps), std::memory_order_relaxed);
             }
-            idx = (int) (gi - floorDiv (gi, phraseSteps) * phraseSteps);
-
-            const Step& st = pattern.steps[(size_t) idx];
-            const int reps = st.slice >= 0 ? std::max (1, (int) st.repeats) : 1;
-            const int sub = reps > 1 ? std::min (reps - 1, (int) ((p - (double) gi) * reps)) : 0;
-            const int64_t key = gi * 64 + sub;
+            const int64_t phraseStart = floorDiv (gi, phraseSteps) * phraseSteps;
+            int sub = 0;
+            locate (pattern, p - (double) phraseStart, idx, sub);
+            const int64_t key = (phraseStart + idx) * 64 + sub;
             if (key != lastKey)
             {
                 lastKey = key;

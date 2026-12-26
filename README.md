@@ -4,7 +4,7 @@ Auto DnB break chopper. Load a loop, it slices it, works out which slices are ki
 ghost notes, then writes jungle-style edits for you: anchors held, fills shuffled, rolls and reverse
 pickups placed where a person would put them in a 2, 4 or 8 bar phrase.
 
-VST3, AU and standalone for macOS, VST3 for Windows. A Fintonlabs plugin. Version 0.1.
+VST3, AU and standalone for macOS, VST3 for Windows. A Fintonlabs plugin. Version 0.2.
 
 ## Download
 
@@ -34,7 +34,7 @@ PREVIEW free-runs it when the transport is stopped.
 | Seed and the dice | Every seed is a repeatable groove. The dice picks a new one. |
 | Evolve | On: every pass through the phrase gets new edits over the same groove, and the same song position always gives the same result. Off: the phrase repeats exactly. |
 | Pitch, Gate, Gain | Applied to every hit. |
-| Loop bars, Slice grid, Snap to hits | How the loop is sliced. Snap pulls each slice onto the nearest transient. |
+| Loop bars, Slice grid, Slice at hits | How the loop is sliced. With Slice at hits on, there is one slice per drum hit, up to one per grid step; off cuts equal pieces. Auto finds the bars from the hits, the tempo in the file name if it has one, and the project tempo, and copes with silence or spare beats around the loop. |
 
 The letters under the waveform are what each slice was classified as. Click one to change it (K, S, H, g).
 
@@ -44,8 +44,9 @@ regeneration until you unlock it. Right-click a step to unlock it.
 
 Drag from DRAG AUDIO OUT into the DAW to get the current phrase as a WAV at the host tempo.
 
-Slices are retriggered on the host grid, not time-stretched, so a 140 bpm break at 174 keeps its pitch
-and gets tighter, the way a sampler would do it.
+Hits are retriggered at the host tempo, not time-stretched, so a 140 bpm break at 174 keeps its pitch
+and gets tighter, the way a sampler would do it. Slower than the original, each hit's tail is carried on
+so there are no holes. The loop's own timing, swing included, is kept.
 
 ## Layout
 
@@ -54,7 +55,7 @@ and gets tighter, the way a sampler would do it.
     tests/     headless engine tests
     tools/     smoke test and screenshot tool for the plugin shell (-DAMEN_TOOLS=ON)
 
-## Known limits in 0.1
+## Known limits in 0.2
 
 - A project remembers the loop by file path. Move the file and it falls back to the built-in break.
 - 4/4 only.
