@@ -72,19 +72,31 @@ int main (int argc, char** argv)
     std::printf ("\n");
 
     CHECK (lp.bars == 2, "bar count guessed as 2");
-    CHECK (lp.numSlices == 32, "32 slices on a 1/16 grid");
+    {
+        // Every step the built-in break plays something on, and no others.
+        const char* want[] = { "x.x.x.xxxxxxx.xx", "x.x.x.xxxxxxx.xx" };
+        bool all = true, none = true;
+        for (int i = 0; i < 32; ++i)
+        {
+            const bool hit = homeSlice (lp, i / 16, i % 16) >= 0;
+            if (want[i / 16][i % 16] == 'x') all = all && hit; else none = none && ! hit;
+        }
+        CHECK (all, "every hit in the break gets its own slice");
+        CHECK (none, "nothing is sliced where there is no hit");
+    }
     CHECK (std::abs (lp.bpm() - 165.0) < 0.1, "source tempo reads 165");
-    const auto kind = [&] (int i) { return lp.slices[(size_t) i].kind; };
-    CHECK (kind (0) == Kind::Kick && kind (2) == Kind::Kick && kind (10) == Kind::Kick && kind (11) == Kind::Kick && kind (16) == Kind::Kick, "kicks classified");
-    CHECK (kind (4) == Kind::Snare && kind (12) == Kind::Snare && kind (20) == Kind::Snare && kind (28) == Kind::Snare && kind (31) == Kind::Snare, "snares classified");
-    CHECK (kind (6) == Kind::Hat || kind (6) == Kind::Ghost, "hat is not mistaken for a kick or snare");
+    const auto kind = [&] (int i) { return lp.slices[(size_t) i].kind; };            // by slice
+    const auto at = [&] (int step) { return kind (homeSlice (lp, step / 16, step % 16)); };   // by step
+    CHECK (at (0) == Kind::Kick && at (2) == Kind::Kick && at (10) == Kind::Kick && at (11) == Kind::Kick && at (16) == Kind::Kick, "kicks classified");
+    CHECK (at (4) == Kind::Snare && at (12) == Kind::Snare && at (20) == Kind::Snare && at (28) == Kind::Snare && at (31) == Kind::Snare, "snares classified");
+    CHECK (at (6) == Kind::Hat || at (6) == Kind::Ghost, "hat is not mistaken for a kick or snare");
     bool mono = true;
     for (int i = 1; i < lp.numSlices; ++i) mono = mono && lp.slices[(size_t) i].start > lp.slices[(size_t) (i - 1)].start && lp.slices[(size_t) (i - 1)].end == lp.slices[(size_t) i].start;
     CHECK (mono && lp.slices[(size_t) (lp.numSlices - 1)].end == lp.length(), "slices are contiguous and ordered");
 
     // Swung hits should have pulled the odd slice starts later than the plain grid.
-    const double grid = (double) lp.length() / lp.numSlices;
-    CHECK (lp.slices[7].start > (int) (7 * grid) + 50, "transient snap follows the swing");
+    const double grid = lp.samplesPer16th();
+    CHECK (lp.slices[(size_t) homeSlice (lp, 0, 7)].start > (int) (7 * grid) + 50, "transient snap follows the swing");
 
     // Template styles hold their anchors whatever the chaos.
     {
@@ -104,7 +116,7 @@ int main (int argc, char** argv)
         GenParams gp; gp.style = Style::Amen; gp.chaos = 0; gp.rolls = 0; gp.reverse = 0; gp.phraseBars = 4;
         Pattern p; generate (p, lp, gp, 0);
         bool ok = true;
-        for (int i = 0; i < 64; ++i) ok = ok && p.steps[(size_t) i].slice == i % 32 && p.steps[(size_t) i].repeats == 1 && ! p.steps[(size_t) i].reverse;
+        for (int i = 0; i < 64; ++i) ok = ok && p.steps[(size_t) i].slice == homeSlice (lp, i / 16, i % 16) && p.steps[(size_t) i].repeats == 1 && ! p.steps[(size_t) i].reverse;
         CHECK (ok, "Amen style with everything at zero plays the loop straight");
     }
 
@@ -246,6 +258,71 @@ int main (int argc, char** argv)
         }
         std::printf ("      straight render error: %.1f dB\n", 10.0 * std::log10 (err / ref + 1.0e-12));
         CHECK (err / ref < 0.001, "straight render matches the source loop");
+    }
+
+    // The same with slices at the hits: the swing survives.
+    {
+        GenParams gp; gp.style = Style::Amen; gp.chaos = 0; gp.rolls = 0; gp.reverse = 0; gp.phraseBars = 2; gp.evolve = false;
+        Pattern p; generate (p, lp, gp, 0);
+        std::vector<float> L, R;
+        renderPattern (lp, p, PlayParams(), lp.rate, lp.bpm(), L, R);
+        double err = 0, ref = 0;
+        for (int i = 200; i < std::min ((int) L.size(), lp.length()) - 1; ++i)
+        {
+            double best = 1.0e9;
+            for (int k = -1; k <= 1; ++k) { const double d = L[(size_t) (i + k)] - lp.L[(size_t) i]; best = std::min (best, d * d); }
+            err += best;  ref += lp.L[(size_t) i] * lp.L[(size_t) i];
+        }
+        std::printf ("      straight render with slices at hits, error: %.1f dB\n", 10.0 * std::log10 (err / ref + 1.0e-12));
+        CHECK (err / ref < 0.001, "slicing at hits keeps the loop's own timing");
+    }
+
+    // Slower than the source, hits ring on instead of leaving holes.
+    {
+        Loop ring;                                   // a steady tail under four hits a bar
+        ring.rate = 44100.0;
+        const int len = (int) (2 * 240.0 / 170.0 * ring.rate);
+        Rng noise (5);
+        ring.L.resize ((size_t) len);
+        for (int i = 0; i < len; ++i)
+        {
+            const double t = std::fmod ((double) i, len / 8.0) / ring.rate;
+            ring.L[(size_t) i] = (float) ((noise.uni() * 2.0 - 1.0) * (0.7 * std::exp (-t / 0.03) + 0.05));
+        }
+        ring.R = ring.L;
+        analyse (ring, 2, 16, true);
+        GenParams gp; gp.style = Style::Amen; gp.chaos = 0; gp.rolls = 0; gp.reverse = 0; gp.phraseBars = 2; gp.evolve = false;
+        Pattern p; generate (p, ring, gp, 0);
+        std::vector<float> L, R;
+        renderPattern (ring, p, PlayParams(), 48000.0, 140.0, L, R);
+        int quiet = 0;
+        for (size_t i = 0; i + 96 < L.size(); i += 96)
+        {
+            float m = 0;
+            for (size_t k = 0; k < 96; ++k) m = std::max (m, std::abs (L[i + k]));
+            quiet += m < 0.004f;
+        }
+        CHECK (ring.numSlices == 8, "eight hits make eight slices");
+        CHECK (quiet == 0, "no holes when the project is slower than the loop");
+    }
+
+    // Bars are found from the hits when the file is not trimmed, and the project tempo settles octaves.
+    {
+        Loop messy; makeDemoBreak (messy, 160.0);
+        const auto body = messy.L;
+        messy.L.insert (messy.L.begin(), 9000, 0.0f);
+        messy.L.insert (messy.L.end(), body.begin(), body.begin() + (int) (messy.rate * 0.6));
+        messy.R = messy.L;
+        analyse (messy, 0, 16, true, 160.0);
+        std::printf ("      untrimmed: %d bars, %.2f bpm, starts at %d\n", messy.bars, messy.bpm(), messy.begin);
+        CHECK (messy.bars == 2 && std::abs (messy.bpm() - 160.0) < 0.8 && std::abs (messy.begin - 9000) < 300, "silence in front and spare beats behind are left out");
+
+        Loop half; makeDemoBreak (half, 87.0);
+        analyse (half, 0, 16, true, 87.0);
+        CHECK (half.bars == 2, "an 87 bpm loop in an 87 bpm project is 2 bars");
+        makeDemoBreak (half, 87.0);
+        analyse (half, 0, 16, true, 0.0, 174.0);
+        CHECK (half.bars == 4, "the same loop named 174 is 4 bars");
     }
 
     // Stopping the transport fades out instead of cutting.

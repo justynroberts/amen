@@ -85,6 +85,49 @@ int main (int argc, char** argv)
     check (q.loopForUi()->slices[6].kind == amen::Kind::Snare, "slice kind override survives save and load");
     check (! q.loopSnapSetting() && q.loopBarsSetting() == 2 && q.presetIndex() == 20, "loop settings and preset survive save and load");
 
+    // A 0.1 project: slices were numbered by step, one on every 16th.
+    {
+        if (auto xml = juce::AudioProcessor::getXmlFromBinary (state.getData(), (int) state.getSize()))
+        {
+            xml->setAttribute ("version", 1);
+            xml->removeAttribute ("barsfound");
+            xml->setAttribute ("bars", 0);
+            xml->setAttribute ("snap", true);
+            xml->setAttribute ("kinds", juce::String::repeatedString ("-", 14) + "3" + juce::String::repeatedString ("-", 17));
+            if (auto* locks = xml->getChildByName ("LOCKS"))
+                for (auto* e : locks->getChildIterator()) e->setAttribute ("sl", 20);
+            juce::MemoryBlock old;
+            juce::AudioProcessor::copyXmlToBinary (*xml, old);
+            AmenProcessor r;
+            r.setPlayConfigDetails (0, 2, 48000.0, 512);
+            r.prepareToPlay (48000.0, 512);
+            r.setStateInformation (old.getData(), (int) old.getSize());
+            r.preview = true;
+            run (r, 4, finite);
+            r.patternSnapshot (pat);
+            const auto loop = r.loopForUi();
+            const int home = amen::homeSlice (*loop, 1, 4), marked = amen::homeSlice (*loop, 0, 14);
+            check (home >= 0 && pat.steps[9].locked && pat.steps[9].slice == home, "a locked step from a 0.1 project still plays the same hit");
+            check (marked >= 0 && loop->slices[(size_t) marked].kind == amen::Kind::Ghost, "a K/S/H/g change from a 0.1 project stays on the same hit");
+        }
+    }
+
+    // Any loops named on the command line: show what they are taken for.
+    for (int i = 2; i < argc; ++i)
+    {
+        AmenProcessor r;
+        r.prepareToPlay (48000.0, 512);
+        const bool ok = r.loadFile (juce::File (juce::String::fromUTF8 (argv[i])));
+        const auto loop = r.loopForUi();
+        juce::MemoryBlock once, twice;
+        r.getStateInformation (once);
+        AmenProcessor again;
+        again.setStateInformation (once.getData(), (int) once.getSize());
+        check (ok && again.loopForUi()->numSlices == loop->numSlices && again.loopForUi()->bars == loop->bars, "loop reopens the same");
+        std::printf ("      %s: %d bars, %.1f bpm, %d slices\n", argv[i], loop->bars, loop->bpm(), loop->numSlices);
+        if (i == 2) { p.setLoopSettings (0, 16, true); p.applyPreset (0); p.loadFile (juce::File (juce::String::fromUTF8 (argv[i]))); run (p, 40, finite); shot (p, outDir.getChildFile ("amen-loop.png")); p.loadDemo(); }
+    }
+
     // drag-out render, then load it back in as a loop
     const auto rendered = p.renderPhraseToFile();
     check (rendered.existsAsFile() && rendered.getSize() > 100000, "phrase renders to a WAV");

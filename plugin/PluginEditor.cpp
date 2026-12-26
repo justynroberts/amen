@@ -531,7 +531,7 @@ AmenEditor::AmenEditor (AmenProcessor& p)
       grid (theme, "Slice grid", { "1/8", "1/16", "1/32" }),
       chaos (theme, "Chaos"), rolls (theme, "Rolls"), reverse (theme, "Reverse"), seed (theme, "Seed"),
       pitch (theme, "Pitch"), gate (theme, "Gate"), gain (theme, "Gain"),
-      evolve (theme, "Evolve"), snap (theme, "Snap to hits"),
+      evolve (theme, "Evolve"), snap (theme, "Slice at hits"),
       dice (theme, "", BinaryData::dice_three_svg, BinaryData::dice_three_svgSize),
       load (theme, "LOAD", BinaryData::folder_svg, BinaryData::folder_svgSize),
       preview (theme, "PREVIEW", BinaryData::play_svg, BinaryData::play_svgSize),

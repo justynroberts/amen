@@ -99,6 +99,9 @@ private:
     juce::String missing;
     int barsSetting = 0, gridSetting = 16;
     bool snapSetting = true;
+    int barsFound = 0;                // what "auto" settled on, saved so a project always reopens the same
+    double namedBpm = 0.0;            // tempo from the file's name or tags, 0 if it has none
+    std::atomic<bool> hostTempoKnown { false };
     std::vector<int> kindOverrides;   // -1 = as classified
 
     juce::AbstractFifo fifo { 512 };

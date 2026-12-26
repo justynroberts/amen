@@ -15,6 +15,29 @@ juce::StringArray styleNames()
         names.add (amen::styleDef ((amen::Style) i).name);
     return names;
 }
+
+// "amen-break_175bpm.wav", "Break 90 BPM", or the tempo an ACID-style WAV carries inside.
+double tempoFromFile (const juce::File& file, const juce::AudioFormatReader& reader)
+{
+    const auto plausible = [] (double bpm) { return bpm >= 40.0 && bpm <= 260.0 ? bpm : 0.0; };
+    const auto name = file.getFileNameWithoutExtension().toLowerCase();
+    for (int at = name.indexOf ("bpm"); at > 0; at = name.indexOf (at + 3, "bpm"))
+    {
+        const auto before = name.substring (0, at).trimCharactersAtEnd (" _-");
+        const auto digits = before.substring (before.trimCharactersAtEnd ("0123456789.").length());
+        if (const double bpm = plausible (digits.getDoubleValue()); bpm > 0.0) return bpm;
+    }
+    return plausible (reader.metadataValues.getValue (juce::WavAudioFormat::acidTempo, "0").getDoubleValue());
+}
+
+// Version 0.1 cut every loop into equal steps and guessed its bars from the length alone.
+int barsInVersion1 (double seconds)
+{
+    int best = 1;
+    for (int b : { 2, 4, 8 })
+        if (std::abs (std::log2 (b * 240.0 / seconds / 140.0)) < std::abs (std::log2 (best * 240.0 / seconds / 140.0))) best = b;
+    return best;
+}
 }
 
 juce::AudioProcessorValueTreeState::ParameterLayout AmenProcessor::createLayout()
@@ -131,7 +154,7 @@ void AmenProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBu
         {
             playing = pos->getIsPlaying();
             if (const auto q = pos->getPpqPosition()) ppq = *q;
-            if (const auto b = pos->getBpm(); b && *b > 20.0) bpm = *b;
+            if (const auto b = pos->getBpm(); b && *b > 20.0) { bpm = *b; hostTempoKnown.store (true, std::memory_order_relaxed); }
         }
     }
     lastBpm.store (bpm, std::memory_order_relaxed);
@@ -207,7 +230,9 @@ void AmenProcessor::reanalyse (bool keepKinds)
     loop->L = srcL;
     loop->R = srcR;
     loop->rate = srcRate;
-    amen::analyse (*loop, barsSetting, gridSetting, snapSetting);
+    amen::analyse (*loop, barsSetting > 0 ? barsSetting : barsFound, gridSetting, snapSetting,
+                   hostTempoKnown.load (std::memory_order_relaxed) ? tempo() : 0.0, namedBpm);
+    barsFound = loop->bars;
 
     if (keepKinds && (int) kindOverrides.size() == loop->numSlices)
     {
@@ -230,6 +255,8 @@ void AmenProcessor::loadDemo()
     srcR = std::move (demo.R);
     srcRate = demo.rate;
     loopFile = juce::File();
+    namedBpm = 0.0;
+    barsFound = 0;
     reanalyse (false);
 }
 
@@ -253,6 +280,8 @@ bool AmenProcessor::loadFile (const juce::File& file)
     srcR.assign (buf.getReadPointer (1), buf.getReadPointer (1) + len);
     srcRate = reader->sampleRate;
     loopFile = file;
+    namedBpm = tempoFromFile (file, *reader);
+    barsFound = 0;
     missing.clear();
     unlockAll();
     reanalyse (false);
@@ -265,6 +294,7 @@ void AmenProcessor::setLoopSettings (int bars, int gridPerBar, bool snap)
     barsSetting = bars;
     gridSetting = gridPerBar;
     snapSetting = snap;
+    barsFound = 0;
     reanalyse (false);
 }
 
@@ -330,9 +360,10 @@ void AmenProcessor::applyPreset (int index)
 void AmenProcessor::getStateInformation (juce::MemoryBlock& dest)
 {
     juce::XmlElement root ("AMEN");
-    root.setAttribute ("version", 1);
+    root.setAttribute ("version", 2);
     root.setAttribute ("file", loopFile == juce::File() ? juce::String() : loopFile.getFullPathName());
     root.setAttribute ("bars", barsSetting);
+    root.setAttribute ("barsfound", barsFound);
     root.setAttribute ("grid", gridSetting);
     root.setAttribute ("snap", snapSetting);
     root.setAttribute ("dark", darkTheme);
@@ -358,6 +389,7 @@ void AmenProcessor::getStateInformation (juce::MemoryBlock& dest)
             e->setAttribute ("rp", (int) s.repeats); e->setAttribute ("rv", s.reverse);
             e->setAttribute ("gt", s.gate);    e->setAttribute ("pt", s.pitch);
             e->setAttribute ("pr", s.pitchRamp); e->setAttribute ("gn", s.gain);
+            e->setAttribute ("sh", s.shift);
         }
     }
     copyXmlToBinary (root, dest);
@@ -383,22 +415,47 @@ void AmenProcessor::setStateInformation (const void* data, int size)
     for (int i = 0; i < kinds.length(); ++i)
         kindOverrides.push_back (kinds[i] == '-' ? -1 : juce::jlimit (0, 3, (int) (kinds[i] - '0')));
 
+    auto savedKindList = kindOverrides;
     const auto path = root->getStringAttribute ("file");
     missing.clear();
     bool loaded = false;
     if (path.isNotEmpty())
     {
-        const auto savedKinds = kindOverrides;
         loaded = loadFile (juce::File (path));          // clears kinds and locks
-        if (loaded) { kindOverrides = savedKinds; reanalyse (true); }
-        else        missing = juce::File (path).getFileName();
+        if (! loaded) missing = juce::File (path).getFileName();
     }
     if (! loaded)
     {
-        const auto savedKinds = kindOverrides;
         loadDemo();
-        if (path.isEmpty()) { kindOverrides = savedKinds; reanalyse (true); }
+        if (path.isNotEmpty()) savedKindList.clear();   // they belonged to the missing file
     }
+
+    // Slices used to be numbered by grid position. Now there is one per hit, so find the hit each
+    // old number falls in.
+    const bool version1 = root->getIntAttribute ("version", 1) < 2;
+    const auto fromVersion1 = [this] (int old)
+    {
+        int found = 0;
+        for (int i = 0; i < uiLoop->numSlices && uiLoop->slices[(size_t) i].slot <= old; ++i) found = i;
+        return found;
+    };
+    int bars = root->getIntAttribute ("barsfound", 0);
+    if (version1 && uiLoop != nullptr) bars = barsInVersion1 (uiLoop->length() / uiLoop->rate);
+    if (barsSetting == 0 && bars > 0 && uiLoop != nullptr)
+    {
+        barsFound = juce::jlimit (1, 8, bars);
+        reanalyse (false);
+    }
+    if (version1 && uiLoop != nullptr)
+    {
+        std::vector<int> moved ((size_t) uiLoop->numSlices, -1);
+        for (int i = 0; i < uiLoop->numSlices; ++i)
+            if (const int slot = uiLoop->slices[(size_t) i].slot; slot < (int) savedKindList.size())
+                moved[(size_t) i] = savedKindList[(size_t) slot];
+        kindOverrides = moved;
+    }
+    else kindOverrides = savedKindList;
+    reanalyse (true);
 
     unlockAll();
     if (auto* locks = root->getChildByName ("LOCKS"))
@@ -407,12 +464,14 @@ void AmenProcessor::setStateInformation (const void* data, int size)
         {
             amen::Step s;
             s.slice = (int16_t) juce::jlimit (amen::kCut, amen::kMaxSlices - 1, e->getIntAttribute ("sl", amen::kTie));
+            if (version1 && s.slice >= 0 && uiLoop != nullptr) s.slice = (int16_t) fromVersion1 (s.slice);
             s.repeats = (uint8_t) juce::jlimit (1, 8, e->getIntAttribute ("rp", 1));
             s.reverse = e->getBoolAttribute ("rv", false);
             s.gate = (float) juce::jlimit (0.05, 1.0, e->getDoubleAttribute ("gt", 1.0));
             s.pitch = (float) juce::jlimit (-24.0, 24.0, e->getDoubleAttribute ("pt", 0.0));
             s.pitchRamp = (float) juce::jlimit (-12.0, 12.0, e->getDoubleAttribute ("pr", 0.0));
             s.gain = (float) juce::jlimit (0.0, 2.0, e->getDoubleAttribute ("gn", 1.0));
+            s.shift = (float) juce::jlimit (-0.5, 0.5, e->getDoubleAttribute ("sh", 0.0));
             editStep (e->getIntAttribute ("i", -1), s);
         }
     }
