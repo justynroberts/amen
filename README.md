@@ -4,7 +4,12 @@ Auto DnB break chopper. Load a loop, it slices it, works out which slices are ki
 ghost notes, then writes jungle-style edits for you: anchors held, fills shuffled, rolls and reverse
 pickups placed where a person would put them in a 2, 4 or 8 bar phrase.
 
-VST3, AU and standalone for macOS. A Fintonlabs plugin. Version 0.1.
+VST3, AU and standalone for macOS, VST3 for Windows. A Fintonlabs plugin. Version 0.1.
+
+## Download
+
+The easiest way is [Audio by Fintonlabs](https://github.com/justynroberts/audio-by-fintonlabs), which installs it and keeps it
+up to date. Or take the signed disk image from [Releases](https://github.com/justynroberts/amen/releases/latest).
 
 ## Build
 

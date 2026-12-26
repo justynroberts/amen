@@ -1,14 +1,12 @@
 name: Mac build
 
+# A test build only. Releases are signed and notarised on a Mac, never here.
 on:
-  push:
-    branches: [main]
-    tags: ['v*']
   pull_request:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   mac:
@@ -40,9 +38,3 @@ jobs:
         with:
           name: Amen-macOS
           path: dist/Amen-macOS.zip
-
-      - name: Attach to release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: dist/Amen-macOS.zip
