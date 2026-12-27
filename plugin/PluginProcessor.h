@@ -48,6 +48,8 @@ public:
     bool loopSnapSetting() const { return snapSetting; }
     juce::String loopName() const { return loopFile == juce::File() ? juce::String ("built-in break") : loopFile.getFileName(); }
     juce::String missingFile() const { return missing; }
+    juce::String loadProblem() const { return problem; }    // why the last file was refused, or empty
+    bool isBuiltIn() const           { return loopFile == juce::File(); }
     std::shared_ptr<amen::Loop> loopForUi() const { return uiLoop; }
 
     void editStep (int index, const amen::Step&);   // writes and locks the step
@@ -96,7 +98,7 @@ private:
     std::vector<float> srcL, srcR;
     double srcRate = 44100.0;
     juce::File loopFile;
-    juce::String missing;
+    juce::String missing, problem;
     int barsSetting = 0, gridSetting = 16;
     bool snapSetting = true;
     int barsFound = 0;                // what "auto" settled on, saved so a project always reopens the same

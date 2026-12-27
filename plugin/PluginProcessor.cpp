@@ -159,7 +159,11 @@ void AmenProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBu
     }
     lastBpm.store (bpm, std::memory_order_relaxed);
 
-    if (! playing && preview.load (std::memory_order_relaxed))
+    // The built-in break is there to try the plugin with, so it only sounds in Preview. The host's
+    // play button plays what the player loaded.
+    if (playing && current != nullptr && current->builtIn && ! preview.load (std::memory_order_relaxed))
+        playing = false;
+    else if (! playing && preview.load (std::memory_order_relaxed))
     {
         playing = true;
         ppq = previewPpq;
@@ -230,6 +234,7 @@ void AmenProcessor::reanalyse (bool keepKinds)
     loop->L = srcL;
     loop->R = srcR;
     loop->rate = srcRate;
+    loop->builtIn = loopFile == juce::File();
     amen::analyse (*loop, barsSetting > 0 ? barsSetting : barsFound, gridSetting, snapSetting,
                    hostTempoKnown.load (std::memory_order_relaxed) ? tempo() : 0.0, namedBpm);
     barsFound = loop->bars;
@@ -265,10 +270,13 @@ bool AmenProcessor::loadFile (const juce::File& file)
     juce::AudioFormatManager formats;
     formats.registerBasicFormats();
     std::unique_ptr<juce::AudioFormatReader> reader (formats.createReaderFor (file));
-    if (reader == nullptr || reader->lengthInSamples < 256 || reader->sampleRate <= 0.0)
-        return false;
+    const auto refuse = [&] (const char* why) { problem = file.getFileName() + " " + why; return false; };
+    if (reader == nullptr || reader->sampleRate <= 0.0)
+        return refuse (file.existsAsFile() ? "can't be read as audio" : "is missing");
+    if (reader->lengthInSamples < 256)
+        return refuse ("is empty");
     if ((double) reader->lengthInSamples / reader->sampleRate > 60.0)   // a loop, not a track
-        return false;
+        return refuse ("is over a minute long");
 
     const int len = (int) reader->lengthInSamples;
     juce::AudioBuffer<float> buf (2, len);
@@ -283,6 +291,7 @@ bool AmenProcessor::loadFile (const juce::File& file)
     namedBpm = tempoFromFile (file, *reader);
     barsFound = 0;
     missing.clear();
+    problem.clear();
     unlockAll();
     reanalyse (false);
     return true;
@@ -423,6 +432,7 @@ void AmenProcessor::setStateInformation (const void* data, int size)
     {
         loaded = loadFile (juce::File (path));          // clears kinds and locks
         if (! loaded) missing = juce::File (path).getFileName();
+        problem.clear();                                // the panel shows it as missing instead
     }
     if (! loaded)
     {

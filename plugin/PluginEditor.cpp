@@ -591,7 +591,7 @@ AmenEditor::AmenEditor (AmenProcessor& p)
     };
 
     preview.setClickingTogglesState (true);
-    preview.setTooltip ("Free-run when the host transport is stopped");
+    preview.setTooltip ("Free-run when the host transport is stopped. The built-in break only plays in Preview");
     preview.onClick = [this] { proc.preview = preview.getToggleState(); };
 
     themeBtn.frameless = true;
@@ -758,9 +758,11 @@ void AmenEditor::timerCallback()
     presetName.setText (juce::String (kPresets[juce::jlimit (0, kNumPresets - 1, proc.presetIndex())].name).toUpperCase());
 
     juce::String next;
-    if (proc.missingFile().isNotEmpty())
+    if (proc.loadProblem().isNotEmpty())
+        next << "NOT LOADED: " << proc.loadProblem();
+    else if (proc.missingFile().isNotEmpty())
         next << "MISSING " << proc.missingFile() << "  ";
-    if (shownLoop != nullptr && shownLoop->numSlices > 0)
+    if (proc.loadProblem().isEmpty() && shownLoop != nullptr && shownLoop->numSlices > 0)
         next << proc.loopName() << "  " << juce::String (shownLoop->bpm(), 1) << " BPM  " << shownLoop->bars
              << (shownLoop->bars == 1 ? " BAR  " : " BARS  ") << shownLoop->numSlices << " SLICES";
     const auto detail = juce::String (gridView.getPattern().numSteps / 16) + " BARS AT " + juce::String (juce::roundToInt (proc.tempo()));

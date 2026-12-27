@@ -30,6 +30,28 @@ static double run (AmenProcessor& p, int blocks, bool& finite)
     return std::sqrt (sum / (blocks * 512.0));
 }
 
+// A host with its transport running.
+struct Rolling : juce::AudioPlayHead
+{
+    double beats = 0;
+    juce::Optional<PositionInfo> getPosition() const override
+    {
+        PositionInfo info;
+        info.setIsPlaying (true); info.setBpm (170.0); info.setPpqPosition (beats);
+        return info;
+    }
+};
+
+static double runInHost (AmenProcessor& p, int blocks, bool& finite)
+{
+    Rolling host;
+    p.setPlayHead (&host);
+    double sum = 0;
+    for (int b = 0; b < blocks; ++b) { sum += std::pow (run (p, 1, finite), 2.0); host.beats += 512.0 / 48000.0 * 170.0 / 60.0; }
+    p.setPlayHead (nullptr);
+    return std::sqrt (sum / blocks);
+}
+
 static void shot (AmenProcessor& p, const juce::File& file)
 {
     std::unique_ptr<juce::AudioProcessorEditor> ed (p.createEditor());
@@ -133,6 +155,47 @@ int main (int argc, char** argv)
     check (rendered.existsAsFile() && rendered.getSize() > 100000, "phrase renders to a WAV");
     check (q.loadFile (rendered) && q.loopForUi()->numSlices > 0, "a WAV loads back in and slices");
     check (run (q, 100, finite) > 0.01 && finite, "the loaded WAV plays");
+    {   // the host's play button plays the player's loop, never the built-in break
+        AmenProcessor h;
+        h.setPlayConfigDetails (0, 2, 48000.0, 512);
+        h.prepareToPlay (48000.0, 512);
+        check (runInHost (h, 200, finite) == 0.0, "the built-in break stays silent when the host plays");
+        h.preview = true;
+        check (runInHost (h, 200, finite) > 0.01, "and plays along with the host in preview");
+        h.preview = false;
+        runInHost (h, 60, finite);
+        check (runInHost (h, 100, finite) == 0.0, "and stops again when preview goes off");
+        check (h.loadFile (rendered) && runInHost (h, 200, finite) > 0.01, "a loaded loop plays when the host plays");
+
+        juce::MemoryBlock saved;
+        h.getStateInformation (saved);
+        AmenProcessor back;
+        back.setPlayConfigDetails (0, 2, 48000.0, 512);
+        back.prepareToPlay (48000.0, 512);
+        back.setStateInformation (saved.getData(), (int) saved.getSize());
+        check (runInHost (back, 200, finite) > 0.01, "and still does when the project is reopened");
+
+        const auto bad = outDir.getChildFile ("not-audio.wav");
+        bad.replaceWithText ("this is not a sound");
+        check (! h.loadFile (bad) && h.loadProblem().contains ("can't be read"), "a file that is not audio says so");
+        shot (h, outDir.getChildFile ("amen-refused.png"));
+        bad.deleteFile();
+        check (runInHost (h, 100, finite) > 0.01, "and the loop from before keeps playing");
+        check (h.loadFile (rendered) && h.loadProblem().isEmpty(), "the message clears on the next good file");
+
+        const auto lengthy = outDir.getChildFile ("over-a-minute.wav");
+        lengthy.deleteFile();
+        {
+            std::unique_ptr<juce::OutputStream> stream = lengthy.createOutputStream();
+            juce::WavAudioFormat wav;
+            auto writer = wav.createWriterFor (stream, juce::AudioFormatWriterOptions().withSampleRate (8000.0).withNumChannels (1).withBitsPerSample (16));
+            juce::AudioBuffer<float> quiet (1, 8000 * 61);
+            quiet.clear();
+            writer->writeFromAudioSampleBuffer (quiet, 0, quiet.getNumSamples());
+        }
+        check (! h.loadFile (lengthy) && h.loadProblem().contains ("over a minute"), "a file over a minute long says so");
+        lengthy.deleteFile();
+    }
     q.loadDemo();
 
     p.setLoopSettings (0, 16, true);

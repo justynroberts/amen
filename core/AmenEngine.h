@@ -59,6 +59,7 @@ struct Loop
 {
     std::vector<float> L, R;
     double rate = 44100.0;
+    bool builtIn = false;      // the break that ships in the plugin, not one the player loaded
     int bars = 1;
     int begin = 0;             // the bars start here ...
     double used = 0;           // ... and last this many samples (0 = the whole file)
