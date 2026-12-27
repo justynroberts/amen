@@ -19,8 +19,9 @@ Needs Xcode command line tools and CMake 3.22 or later. JUCE 8.0.9 is downloaded
 The script runs the engine tests, builds a universal binary and copies the VST3 and AU into
 `~/Library/Audio/Plug-Ins`. Rescan in your DAW afterwards.
 
-Amen! is an instrument. Put it on a MIDI track and press play; it follows the host tempo and position.
-PREVIEW free-runs it when the transport is stopped.
+Amen! is an instrument. Put it on a MIDI track and load a loop; it follows the host tempo and position.
+PREVIEW free-runs it when the transport is stopped. The built-in break is only there to try things with, so it
+sounds in PREVIEW and stays silent when the host plays. A file that won't load says why at the top right.
 
 ## Using it
 
@@ -57,7 +58,7 @@ so there are no holes. The loop's own timing, swing included, is kept.
 
 ## Known limits in 0.2
 
-- A project remembers the loop by file path. Move the file and it falls back to the built-in break.
+- A project remembers the loop by file path. Move the file and it shows MISSING and stays silent until you load it again.
 - 4/4 only.
 - The built-in break is synthesised in code. No samples ship with the plugin.
 
