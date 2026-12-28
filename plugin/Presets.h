@@ -11,7 +11,7 @@ struct AmenPreset
     bool evolve;
 };
 
-// Eight per style. The seed comes from the preset's position, so each one starts on its own groove.
+// The seed comes from the preset's position, so each one starts on its own groove.
 inline const AmenPreset kPresets[] = {
     { "Straight Amen",       amen::Style::Amen,      0.00f, 0.00f, 0.00f, 2,  0, 1.0f, false },
     { "Amen Light Edits",    amen::Style::Amen,      0.20f, 0.30f, 0.10f, 4,  0, 1.0f, true },
@@ -84,7 +84,22 @@ inline const AmenPreset kPresets[] = {
     { "Speedcore Fill",      amen::Style::Breakcore, 0.80f, 0.90f, 0.30f, 1,  5, 1.0f, true },
     { "Broken Machine",      amen::Style::Breakcore, 0.70f, 0.50f, 0.80f, 4,  0, 0.5f, true },
     { "Evolving Chaos",      amen::Style::Breakcore, 0.55f, 0.70f, 0.50f, 8,  0, 1.0f, true },
+
+    // The loop as it was played, with small changes. Add to the end only: projects save the number.
+    { "Just the Loop",       amen::Style::Original,  0.00f, 0.00f, 0.00f, 4,  0, 1.0f, false },
+    { "One Small Change",    amen::Style::Original,  0.15f, 0.00f, 0.00f, 4,  0, 1.0f, true },
+    { "Close to Home",       amen::Style::Original,  0.30f, 0.15f, 0.00f, 4,  0, 1.0f, true },
+    { "Light Touch",         amen::Style::Original,  0.40f, 0.20f, 0.10f, 4,  0, 1.0f, true },
+    { "Another Take",        amen::Style::Original,  0.55f, 0.20f, 0.00f, 4,  0, 1.0f, true },
+    { "Drummer's Choice",    amen::Style::Original,  0.70f, 0.30f, 0.10f, 4,  0, 1.0f, true },
+    { "Long and Loose",      amen::Style::Original,  0.45f, 0.30f, 0.15f, 8,  0, 1.0f, true },
+    { "Two Bar Answer",      amen::Style::Original,  0.50f, 0.25f, 0.00f, 2,  0, 1.0f, true },
+    { "Same Every Time",     amen::Style::Original,  0.40f, 0.20f, 0.00f, 4,  0, 1.0f, false },
+    { "Fill at the End",     amen::Style::Original,  0.25f, 0.90f, 0.00f, 4,  0, 1.0f, true },
+    { "Quiet Turnaround",    amen::Style::Original,  0.30f, 0.10f, 0.50f, 8,  0, 1.0f, true },
+    { "Busy Hands",          amen::Style::Original,  1.00f, 0.40f, 0.10f, 4,  0, 1.0f, true },
 };
 
 inline constexpr int kNumPresets = (int) (sizeof (kPresets) / sizeof (kPresets[0]));
+inline constexpr int kFirstPreset = 66;   // what a new Amen! opens with: Close to Home
 inline int presetSeed (int index) { return (index * 37 + 11) % 1000; }

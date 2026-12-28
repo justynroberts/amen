@@ -4,7 +4,7 @@ Auto DnB break chopper. Load a loop, it slices it, works out which slices are ki
 ghost notes, then writes jungle-style edits for you: anchors held, fills shuffled, rolls and reverse
 pickups placed where a person would put them in a 2, 4 or 8 bar phrase.
 
-VST3, AU and standalone for macOS, VST3 for Windows. A Fintonlabs plugin. Version 0.2.
+VST3, AU and standalone for macOS, VST3 for Windows. A Fintonlabs plugin. Version 0.3.
 
 ## Download
 
@@ -27,7 +27,7 @@ sounds in PREVIEW and stays silent when the host plays. A file that won't load s
 
 | Control | What it does |
 |---|---|
-| Style | Amen and Jungle edit the break's own rhythm. Two-Step, Roller, Liquid, Neuro and Half-Time rebuild it on a kick and snare template. Breakcore has no anchors at all. |
+| Style | Original plays your loop as it is, with one or two small changes in a bar: another take of the same drum, a beat from another bar, a doubled or missing hat, a soft extra snare. Amen and Jungle edit the break's own rhythm. Two-Step, Roller, Liquid, Neuro and Half-Time rebuild it on a kick and snare template. Breakcore has no anchors at all. |
 | Chaos | How many steps get edited: swaps, stutters, doubles, cuts, pitch jumps. |
 | Rolls | How often a bar ends in a roll that speeds up. Bigger at the end of the phrase. |
 | Reverse | How often a reversed hit swells into an anchor. |
@@ -35,7 +35,7 @@ sounds in PREVIEW and stays silent when the host plays. A file that won't load s
 | Seed and the dice | Every seed is a repeatable groove. The dice picks a new one. |
 | Evolve | On: every pass through the phrase gets new edits over the same groove, and the same song position always gives the same result. Off: the phrase repeats exactly. |
 | Pitch, Gate, Gain | Applied to every hit. |
-| Loop bars, Slice grid, Slice at hits | How the loop is sliced. With Slice at hits on, there is one slice per drum hit, up to one per grid step; off cuts equal pieces. Auto finds the bars from the hits, the tempo in the file name if it has one, and the project tempo, and copes with silence or spare beats around the loop. |
+| Loop bars, Slice grid, Slice at hits | How the loop is sliced. With Slice at hits on, there is one slice per drum hit, up to one per grid step; off cuts equal pieces. Auto follows the drummer from beat to beat, so it copes with a tempo that drifts, odd numbers of bars, and silence or spare beats around the loop. It also uses the tempo in the file name if there is one, and the project tempo: a 95 bpm break in a 174 project is read as 190. Choose the bars by hand if it gets it wrong. |
 
 The letters under the waveform are what each slice was classified as. Click one to change it (K, S, H, g).
 
@@ -47,16 +47,19 @@ Drag from DRAG AUDIO OUT into the DAW to get the current phrase as a WAV at the 
 
 Hits are retriggered at the host tempo, not time-stretched, so a 140 bpm break at 174 keeps its pitch
 and gets tighter, the way a sampler would do it. Slower than the original, each hit's tail is carried on
-so there are no holes. The loop's own timing, swing included, is kept.
+so there are no holes. Swing is kept, and a drummer's drift is evened out to the project's tempo. When two drums
+fall inside one step, the second is moved to the project's tempo too, and left out when the slice is used elsewhere.
+
+Projects saved before 0.3 keep the slices they had. Load the loop again to have it read the new way.
 
 ## Layout
 
     core/      the engine, no JUCE: slicing, classification, generator, playback
-    plugin/    JUCE processor, editor and the 64 presets
+    plugin/    JUCE processor, editor and the 76 presets
     tests/     headless engine tests
     tools/     smoke test and screenshot tool for the plugin shell (-DAMEN_TOOLS=ON)
 
-## Known limits in 0.2
+## Known limits in 0.3
 
 - A project remembers the loop by file path. Move the file and it shows MISSING and stays silent until you load it again.
 - 4/4 only.

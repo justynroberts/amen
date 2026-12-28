@@ -674,8 +674,9 @@ void AmenEditor::showPresetMenu()
 {
     juce::PopupMenu menu;
     menu.setLookAndFeel (&look);
-    for (int s = 0; s < (int) amen::Style::Count; ++s)
+    for (int n = 0; n < (int) amen::Style::Count; ++n)
     {
+        const int s = (n + (int) amen::Style::Original) % (int) amen::Style::Count;   // the gentlest ones first
         juce::PopupMenu sub;
         for (int i = 0; i < kNumPresets; ++i)
             if ((int) kPresets[i].style == s)

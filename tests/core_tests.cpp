@@ -325,6 +325,109 @@ int main (int argc, char** argv)
         CHECK (half.bars == 4, "the same loop named 174 is 4 bars");
     }
 
+    // A drummer who drifts, over seven bars, with nothing in the name to go on.
+    {
+        const auto drums = [] (double bpm, double drift, int bars, bool extra, std::vector<double>& at)
+        {
+            Loop d;  d.rate = 44100.0;
+            Rng noise (9);
+            at.clear();
+            double t = 0;
+            for (int i = 0; i <= bars * 16; ++i) { at.push_back (t); t += 15.0 / (bpm * (1.0 + drift * std::sin (i * 0.11))) * d.rate; }
+            d.L.assign ((size_t) at.back(), 0.0f);
+            const auto hit = [&] (double from, float level, float tone, double fall)
+            {
+                for (int i = 0; i < (int) (0.25 * d.rate) && (size_t) (from + i) < d.L.size(); ++i)
+                {
+                    const double s = i / d.rate;
+                    const double body = tone > 0 ? std::sin (6.2831853 * tone * s) : 0.0, hiss = noise.uni() * 2.0 - 1.0;
+                    d.L[(size_t) (from + i)] += (float) (level * std::exp (-s / fall) * (tone > 100 ? 0.5 * body + 0.6 * hiss : tone > 0 ? body : hiss));
+                }
+            };
+            for (int i = 0; i < bars * 16; ++i)
+            {
+                const int s = i % 16;
+                if (s == 0 || s == 10) hit (at[(size_t) i], 0.8f, 60.0f, 0.08);
+                if (s == 4 || s == 12) hit (at[(size_t) i], 0.7f, 190.0f, 0.05);
+                if (s % 2 == 0)        hit (at[(size_t) i], 0.15f, 0.0f, 0.015);
+                if (extra && s == 7) { hit (at[(size_t) i], 0.3f, 0.0f, 0.01); hit (at[(size_t) i] + 0.52 * (at[(size_t) i + 1] - at[(size_t) i]), 0.3f, 0.0f, 0.01); hit (at[(size_t) i + 1], 0.4f, 0.0f, 0.015); }
+            }
+            d.R = d.L;
+            return d;
+        };
+        std::vector<double> at;
+        Loop live = drums (112.0, 0.03, 7, false, at);
+        analyse (live, 0, 16, true);
+        int right = 0;
+        for (int b = 0; b < live.bars; ++b)
+            for (int s : { 0, 4, 10, 12 })
+            {
+                const int h = homeSlice (live, b, s);
+                right += h >= 0 && std::abs (live.slices[(size_t) h].start - at[(size_t) (b * 16 + s)]) < 0.012 * live.rate
+                      && live.slices[(size_t) h].kind == (s == 4 || s == 12 ? Kind::Snare : Kind::Kick);
+            }
+        std::printf ("      drifting: %d bars, %.1f bpm, %d of %d on their step\n", live.bars, live.bpm(), right, live.bars * 4);
+        CHECK (live.bars == 4 && right == 16, "the beat is followed through a drummer's drift and an odd number of bars");
+
+        Loop again = live;
+        const auto beats = live.beats;
+        analyse (again, 0, 16, true, 90.0, 0.0, &beats);
+        CHECK (again.bars == live.bars && again.numSlices == live.numSlices && again.slices[9].start == live.slices[9].start, "saved beats reopen the same at another tempo");
+
+        Loop slow = drums (95.0, 0.0, 4, false, at);
+        analyse (slow, 0, 16, true, 174.0);
+        CHECK (slow.bars == 8 && std::abs (slow.bpm() - 190.0) < 2.0, "a 95 bpm break in a 174 project counts as 190");
+        analyse (slow, 0, 16, true, 174.0, 95.0);
+        CHECK (slow.bars == 8, "and so does one named 95");
+        analyse (slow, 4, 16, true, 174.0);
+        CHECK (slow.bars == 4, "but a number of bars chosen by hand is kept");
+
+        // Two drums inside one 16th.
+        Loop pair = drums (120.0, 0.0, 2, true, at);
+        analyse (pair, 2, 16, true);
+        const int two = homeSlice (pair, 0, 7);
+        CHECK (two >= 0 && pair.slices[(size_t) two].inners == 1, "the second drum inside a step is known about");
+        if (two >= 0 && pair.slices[(size_t) two].inners == 1)
+        {
+            const auto loudest = [&] (int step)      // around where the second drum would sound
+            {
+                Pattern p;  p.numSteps = 32;
+                p.steps[(size_t) step].slice = (int16_t) two;
+                std::vector<float> L, R;
+                renderPattern (pair, p, PlayParams(), pair.rate, 90.0, L, R);
+                const double per = pair.rate * 15.0 / 90.0;
+                float m = 0;
+                for (int i = (int) ((step + 0.50) * per); i < (int) ((step + 0.62) * per); ++i) m = std::max (m, std::abs (L[(size_t) i]));
+                return m;
+            };
+            CHECK (loudest (7) > 0.15f, "in its own place it plays, at the project's tempo");
+            CHECK (loudest (10) < 0.03f, "moved elsewhere it is left out");
+        }
+    }
+
+    // The Original style stays close to the loop.
+    {
+        int same = 0, all = 0, differing = 0;
+        bool firstBar = true, anchored = true;
+        for (int seed = 0; seed < 200; ++seed)
+        {
+            GenParams gp;  gp.style = Style::Original;  gp.chaos = 0.4f;  gp.rolls = 0.2f;  gp.reverse = 0.1f;  gp.phraseBars = 4;  gp.seed = seed;
+            Pattern p;  generate (p, lp, gp, 0);
+            int here = 0;
+            for (int i = 0; i < p.numSteps; ++i)
+            {
+                const bool kept = p.steps[(size_t) i].slice == homeSlice (lp, i / 16, i % 16) && p.steps[(size_t) i].repeats == 1 && ! p.steps[(size_t) i].reverse;
+                same += kept;  ++all;  here += ! kept;
+                if (i < 14 && ! kept) firstBar = false;
+                if (i % 16 == 0 && ! kept) anchored = false;
+            }
+            differing += here > 0;
+        }
+        std::printf ("      Original keeps %.0f%% of the steps, %d of 200 seeds change something\n", 100.0 * same / all, differing);
+        CHECK (same > 0.85 * all && differing > 190, "Original changes a little, nearly every time");
+        CHECK (firstBar && anchored, "and leaves the first bar and every downbeat alone");
+    }
+
     // Stopping the transport fades out instead of cutting.
     {
         Engine e; e.prepare (48000.0); e.setLoop (&lp);
