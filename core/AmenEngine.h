@@ -24,12 +24,14 @@ constexpr int kTie         = -1;   // no trigger, the previous hit rings on
 constexpr int kCut         = -2;   // silence
 
 enum class Kind : uint8_t { Kick = 0, Snare, Hat, Ghost };
-enum class Style : int { Amen = 0, Jungle, TwoStep, Roller, Liquid, Neuro, HalfTime, Breakcore, Count };
+enum class Style : int { Amen = 0, Jungle, TwoStep, Roller, Liquid, Neuro, HalfTime, Breakcore, Original, Count };   // add to the end only: projects save the number
 
 struct Slice
 {
     int start = 0, end = 0;
     int playEnd = 0;           // where the audio stops belonging to this hit's place in the pattern
+    int hitEnd = 0;            // where the next drum inside this slice starts, or playEnd if there is none
+    int inner = 0, inners = 0; // those further drums, in Loop::innerHits
     int slot = 0;              // position on the slice grid
     float decay = 0;           // how fast the tail dies away, per source sample
     Kind kind = Kind::Ghost;
@@ -66,12 +68,29 @@ struct Loop
     int slots = 16;            // slice grid positions in the loop
     int numSlices = 0;
     std::array<Slice, kMaxSlices> slices {};
+    std::vector<int> innerHits;               // drums that fall between two steps, see Slice::inner
     std::array<float, kMaxSteps> groove {};   // timing of each 16th against the grid, in steps
 
     int length() const { return (int) L.size(); }
     double bpm() const { return length() > 0 ? bars * 240.0 * rate / span() : 0.0; }
     double span() const { return used > 0 ? used : (double) length(); }
     double samplesPer16th() const { return span() / (bars * 16.0); }
+
+    // Where every beat is (bars * 4 + 1 of them), when the drummer was followed. Empty: dead even.
+    std::vector<double> beats;
+    double timeOf (double step) const          // 16ths from the start of the loop -> sample
+    {
+        if (beats.size() < 2) return begin + step * samplesPer16th();
+        const int b = std::clamp ((int) std::floor (step / 4.0), 0, (int) beats.size() - 2);
+        return beats[(size_t) b] + (beats[(size_t) b + 1] - beats[(size_t) b]) * (step / 4.0 - b);
+    }
+    double stepAt (double sample) const        // and back
+    {
+        if (beats.size() < 2) return (sample - begin) / samplesPer16th();
+        int b = 0;
+        while (b + 2 < (int) beats.size() && sample >= beats[(size_t) b + 1]) ++b;
+        return 4.0 * (b + (sample - beats[(size_t) b]) / (beats[(size_t) b + 1] - beats[(size_t) b]));
+    }
 };
 
 struct GenParams
@@ -117,7 +136,7 @@ struct Rng
 
 constexpr float kQuietest = 0.10f, kMask = 0.8f;   // hit detection, against the biggest hit
 
-struct Hit { int at = 0; float strength = 0; };
+struct Hit { int at = 0; float strength = 0; float low = 0, mid = 0; };   // low and mid: level against the loudest
 
 // Three bands, each from its own two-pole filter so a kick's fundamental does not leak
 // into the mid band: below 150 Hz, 250 Hz to 4 kHz, above 4 kHz.
@@ -240,7 +259,83 @@ inline std::vector<Hit> findHits (const Loop& lp, const Bands& bands)
         at = std::max (0, at - (int) (0.0018 * lp.rate));
         if (hits.empty() || at > hits.back().at) hits.push_back ({ at, v / maxFlux });
     }
+    float topLow = 1.0e-9f, topMid = 1.0e-9f;
+    for (auto& h : hits)
+    {
+        double a = 0, b = 0;
+        const int to = std::min (len, h.at + (int) (0.05 * lp.rate));
+        for (int i = h.at; i < to; ++i)
+        {
+            a += (double) bands.lo[(size_t) i] * bands.lo[(size_t) i];
+            b += (double) bands.md[(size_t) i] * bands.md[(size_t) i];
+        }
+        h.low = (float) std::sqrt (a);  h.mid = (float) std::sqrt (b);
+        topLow = std::max (topLow, h.low);  topMid = std::max (topMid, h.mid);
+    }
+    for (auto& h : hits) { h.low /= topLow;  h.mid /= topMid; }
     return hits;
+}
+
+// Follows a drummer from beat to beat, starting at `from` with a guess at the beat length. Each beat is
+// looked for near where the last ones say it should be, and the tempo drifts with what is found.
+inline std::vector<double> followBeats (const std::vector<Hit>& hits, double from, double beat, double len)
+{
+    std::vector<double> out { from };
+    double t = from, p = beat;
+    while (out.size() <= (size_t) kMaxBars * 4)
+    {
+        const double want = t + p;
+        if (want > len + 0.25 * p) break;
+        double best = 0.1, off = 0;
+        for (const auto& h : hits)
+        {
+            const double d = h.at - want;
+            if (std::abs (d) > 0.12 * p) continue;
+            const double w = (0.3 + h.strength) * std::exp (-d * d / (2.0 * 0.0016 * p * p));
+            if (w > best) { best = w; off = d; }
+        }
+        t = want + 0.8 * off;
+        p = std::clamp (p + 0.25 * off, beat * 0.94, beat * 1.06);
+        out.push_back (t);
+    }
+    return out;
+}
+
+// How much a set of beats sounds like a bar of drums: every hit near a 16th (straight or swung), snares on
+// 2 and 4, kicks on 1.
+struct Feel { double fit = 0, back = 0; };
+inline Feel feelOf (const std::vector<Hit>& hits, const Loop& grid)
+{
+    constexpr double loose = 13.0;
+    const double steps = grid.bars * 16.0, per16ms = grid.samplesPer16th() / grid.rate * 1000.0;
+    const double luck = std::min (0.95, loose * 2.5066 / per16ms * std::erf (per16ms / (2.0 * 1.41421 * loose)));
+    Feel f;
+    f.fit = -1.0;
+    for (const double swing : { 0.0, 0.12, 0.22, 0.33 })
+    {
+        double sum = 0, total = 1.0e-9;
+        for (const auto& h : hits)
+        {
+            const double x = grid.stepAt (h.at);
+            if (x < -0.2 || x > steps) continue;
+            const double even = std::abs (x - 2.0 * std::round (x / 2.0));
+            const double odd = std::abs (x - 1.0 - swing - 2.0 * std::round ((x - 1.0 - swing) / 2.0));
+            const double ms = std::min (even, odd) * per16ms;
+            sum += h.strength * std::exp (-(ms * ms) / (2.0 * loose * loose));
+            total += h.strength;
+        }
+        f.fit = std::max (f.fit, (sum / total - luck) / (1.0 - luck) - (swing > 0 ? 0.04 : 0.0));
+    }
+    double mid[4] {}, low[4] {};
+    for (int b = 0; b < grid.bars * 4; ++b)
+    {
+        double m = 0, l = 0;
+        for (const auto& h : hits)
+            if (std::abs (grid.stepAt (h.at) - b * 4) * per16ms < 40.0) { m = std::max (m, (double) h.mid); l = std::max (l, (double) h.low); }
+        mid[b & 3] += m / grid.bars;  low[b & 3] += l / grid.bars;
+    }
+    f.back = 0.5 * (mid[1] + mid[3]) - 0.5 * (mid[0] + mid[2]) + 0.6 * (low[0] - 0.5 * (low[1] + low[3]));
+    return f;
 }
 
 // How well the hits sit on a 16th grid: 1 is spot on, 0 is what random hits would score. Without
@@ -265,17 +360,24 @@ inline double gridFit (const std::vector<Hit>& hits, double begin, double per16,
 // Where the bars are. Most loops are trimmed to a whole number of bars, but some have silence
 // in front, a tail behind or a few extra beats, and those are measured from the hits instead.
 // hostBpm and namedBpm (from the file) settle "2 bars at 87 or 4 at 174?"; 0 = not known.
-inline void findBars (Loop& lp, const std::vector<Hit>& hits, int barsRequested, double hostBpm, double namedBpm)
+inline void findBars (Loop& lp, const std::vector<Hit>& hits, int barsRequested, double hostBpm, double namedBpm, bool follow)
 {
     const double len = lp.length(), rate = lp.rate;
     const auto bpmOf = [&] (double used, int b) { return b * 240.0 * rate / used; };
+    // A break labelled 90 is just as much a 180 one. In a 174 project it has to be read that way,
+    // or every hit is squeezed into half its length.
+    const auto fromName = [&] (double bpm)
+    {
+        const double d = std::log2 (bpm / namedBpm);
+        return hostBpm > 20.0 ? std::min (std::abs (d), std::min (std::abs (d - 1.0), std::abs (d + 1.0))) : std::abs (d);
+    };
     const auto taste = [&] (double bpm)
     {
         double d = 0.5 * std::abs (std::log2 (bpm / 118.0));
         if (bpm > 190.0) d += 3.0 * std::log2 (bpm / 190.0);
         if (bpm < 68.0)  d += 3.0 * std::log2 (68.0 / bpm);
         if (hostBpm > 20.0)  d += std::abs (std::log2 (bpm / hostBpm));
-        if (namedBpm > 20.0) d += 4.0 * std::abs (std::log2 (bpm / namedBpm));
+        if (namedBpm > 20.0) d += 4.0 * fromName (bpm);
         return d;
     };
 
@@ -292,10 +394,57 @@ inline void findBars (Loop& lp, const std::vector<Hit>& hits, int barsRequested,
         if (barsRequested > 0) break;
     }
     const double trimBpm = bpmOf (len, lp.bars);
-    const bool nameAgrees = namedBpm <= 20.0 || std::abs (trimBpm / namedBpm - 1.0) < 0.012;
+    const bool nameAgrees = namedBpm <= 20.0 || fromName (trimBpm) < 0.017;
     if (hits.size() < 6 || (nameAgrees && (namedBpm > 20.0 || trimFit > 0.55))) return;
 
-    // Not trimmed: try every tempo from the first solid hit.
+    if (follow)
+    {
+        // Played by a person, or not cut to whole bars. Follow the beat from each likely first hit at every
+        // tempo, and keep the reading that is most like a bar of drums.
+        const auto worth = [&] (const Loop& g, int skipped, double cover)   // cover: how much of the file is used, and more if it ends on a bar
+        {
+            const auto f = feelOf (hits, g);
+            return f.fit + 0.35 * f.back + 0.15 * cover - 0.25 * taste (bpmOf (g.used, g.bars)) - 0.1 * skipped;
+        };
+        Loop trimmed, trial;
+        trimmed.rate = trial.rate = rate;
+        trimmed.bars = lp.bars;  trimmed.used = len;
+        double best = worth (trimmed, 0, 2.0) + 0.05;
+        std::vector<double> found;
+        int foundBars = 0, skipped = 0;
+        for (const auto& h : hits)
+        {
+            if (skipped > 2 || h.at > 0.25 * len) break;
+            if (h.strength < 0.3f) continue;
+            for (double bpm = 62.0; bpm <= 200.0; bpm *= 1.012)
+            {
+                auto beats = followBeats (hits, h.at, 60.0 / bpm * rate, len);
+                const int have = ((int) beats.size() - 1) / 4;
+                int b = 0;
+                if (barsRequested > 0) b = have >= lp.bars ? lp.bars : 0;
+                else for (int c : { 1, 2, 4, 8 }) if (have >= c) b = c;
+                if (b == 0) continue;
+                const bool wholeBars = (beats.size() - 1) % 4 == 0 && std::abs (beats.back() - len) < 0.2 * 60.0 / bpm * rate;
+                const double cover = b * 4.0 / (double) (beats.size() - 1) + (wholeBars ? 1.0 : 0.0);
+                beats.resize ((size_t) b * 4 + 1);
+                trial.bars = b;  trial.begin = h.at;  trial.used = beats.back() - h.at;
+                trial.beats = std::move (beats);
+                const double score = worth (trial, skipped, cover);
+                if (score > best) { best = score; found = trial.beats; foundBars = b; }
+            }
+            ++skipped;
+        }
+        if (foundBars > 0)
+        {
+            lp.bars = foundBars;
+            lp.beats = std::move (found);
+            lp.begin = (int) lp.beats.front();
+            lp.used = lp.beats.back() - lp.beats.front();
+        }
+        return;
+    }
+
+    // Projects from before 0.3: try every tempo from the first solid hit.
     int first = hits.front().at;
     for (const auto& h : hits) if (h.strength > 0.3f) { first = h.at; break; }
     double best = -1.0e9, bestFit = 0, bestPer16 = 0;
@@ -338,6 +487,20 @@ inline void findBars (Loop& lp, const std::vector<Hit>& hits, int barsRequested,
     lp.begin = first;
     lp.bars = bestBars;
     lp.used = bestPer16 * 16.0 * bestBars;
+}
+
+// A 95 bpm break in a 174 project would have every hit cut to half its length. Counted as 190 it plays
+// at nearly its own speed, so that is how it is read. A long one then fills the eight bars with its first half.
+inline void fitToProject (Loop& lp, double hostBpm)
+{
+    if (hostBpm / lp.bpm() < 1.6) return;
+    const int old = lp.bars, beats = std::min (old * 2, kMaxBars) * 4;
+    std::vector<double> fine;
+    for (int i = 0; i <= beats; ++i) fine.push_back (lp.timeOf (i * 2.0));
+    lp.bars = beats / 4;
+    lp.beats = std::move (fine);
+    lp.begin = (int) lp.beats.front();
+    lp.used = lp.beats.back() - lp.beats.front();
 }
 
 inline void classify (Loop& lp)
@@ -389,23 +552,38 @@ inline void classify (Loop& lp)
 
 // barsRequested 0 = work it out. gridPerBar is 8, 16 or 32. With `atHits` there is one slice per
 // hit; without it the loop is cut into equal pieces.
-inline void analyse (Loop& lp, int barsRequested, int gridPerBar, bool atHits, double hostBpm = 0, double namedBpm = 0)
+inline void analyse (Loop& lp, int barsRequested, int gridPerBar, bool atHits, double hostBpm = 0, double namedBpm = 0,
+                     const std::vector<double>* savedBeats = nullptr, bool follow = true)
 {
     const int len = lp.length();
     lp.numSlices = 0;
     lp.begin = 0;
     lp.used = 0;
     lp.groove.fill (0.0f);
+    lp.innerHits.clear();
+    lp.beats.clear();
     if (len < 256) return;
     if (lp.R.size() != lp.L.size()) lp.R = lp.L;
 
     const Bands bands (lp);
     const auto hits = findHits (lp, bands);
-    findBars (lp, hits, barsRequested, hostBpm, namedBpm);
+    if (savedBeats != nullptr && savedBeats->size() >= 5 && savedBeats->size() <= (size_t) kMaxBars * 4 + 1)
+    {
+        // A project remembers its beats, so it reopens the same whatever the tempo is by then.
+        lp.beats = *savedBeats;
+        lp.bars = (int) (lp.beats.size() - 1) / 4;
+        lp.begin = (int) lp.beats.front();
+        lp.used = lp.beats.back() - lp.beats.front();
+    }
+    else
+    {
+        findBars (lp, hits, barsRequested, hostBpm, namedBpm, follow);
+        if (follow && barsRequested == 0 && hostBpm > 20.0) fitToProject (lp, hostBpm);
+    }
 
     lp.slots = std::clamp (lp.bars * gridPerBar, 1, kMaxSlices);
-    const double slotLen = lp.span() / lp.slots;
-    const int loopEnd = std::min (len, (int) std::lround (lp.begin + lp.span()));
+    const double slotSteps = lp.bars * 16.0 / lp.slots;
+    const int loopEnd = std::min (len, (int) std::lround (lp.timeOf (lp.bars * 16.0)));
 
     // One hit per grid position, the strongest if two land on the same one. A hit that loses
     // out stays inside the slice before it, so nothing goes missing.
@@ -415,7 +593,7 @@ inline void analyse (Loop& lp, int barsRequested, int gridPerBar, bool atHits, d
     {
         for (const auto& h : hits)
         {
-            const int slot = (int) std::lround ((h.at - lp.begin) / slotLen);
+            const int slot = (int) std::lround (lp.stepAt (h.at) / slotSteps);
             if (slot < 1 || slot >= lp.slots || h.at >= loopEnd - 64) continue;
             auto& have = bySlot[(size_t) slot];
             if (have.at < 0 || h.strength > have.strength) have = h;
@@ -426,7 +604,7 @@ inline void analyse (Loop& lp, int barsRequested, int gridPerBar, bool atHits, d
     }
     if (! atHits)
         for (int i = 1; i < lp.slots; ++i)
-            bySlot[(size_t) i] = { std::min (loopEnd - 1, (int) std::lround (lp.begin + i * slotLen)), 0.0f };
+            bySlot[(size_t) i] = { std::min (loopEnd - 1, (int) std::lround (lp.timeOf (i * slotSteps))), 0.0f };
 
     int n = 0;
     for (int i = 0; i < lp.slots; ++i)
@@ -451,6 +629,16 @@ inline void analyse (Loop& lp, int barsRequested, int gridPerBar, bool atHits, d
         if (onStep (s.slot)) while (j < n && ! onStep (lp.slices[(size_t) j].slot)) ++j;
         s.playEnd = j < n ? lp.slices[(size_t) j].start : loopEnd;
 
+        // Other drums in here. Two within 45 ms are one flam, and stay together.
+        s.inner = (int) lp.innerHits.size();
+        for (const auto& h : hits)
+            if (h.at > (s.inners > 0 ? lp.innerHits.back() : s.start) + (int) (0.045 * lp.rate) && h.at < s.playEnd - (int) (0.01 * lp.rate))
+            {
+                lp.innerHits.push_back (h.at);
+                ++s.inners;
+            }
+        s.hitEnd = s.inners > 0 ? lp.innerHits[(size_t) s.inner] : s.playEnd;
+
         const int w = std::max (1, std::min (window, s.end - s.start));
         double a = 0, b = 0, c = 0;
         for (int k = s.start; k < std::min (len, s.start + w); ++k)
@@ -463,21 +651,20 @@ inline void analyse (Loop& lp, int barsRequested, int gridPerBar, bool atHits, d
         s.energy = s.low + s.mid + s.high;
 
         // How fast the second half dies away, for holding the hit longer than it was recorded.
-        const int q = (s.playEnd - s.start) / 4;
+        const int q = (s.hitEnd - s.start) / 4;
         double e3 = 1.0e-12, e4 = 1.0e-12;
         for (int k = 0; k < q; ++k)
         {
             const double x = lp.L[(size_t) (s.start + 2 * q + k)], y = lp.L[(size_t) (s.start + 3 * q + k)];
             e3 += x * x;  e4 += y * y;
         }
-        const double slowest = 0.693 / (0.12 * lp.rate);
+        const double slowest = 0.693 / (0.07 * lp.rate);
         s.decay = (float) std::clamp (q > 0 ? 0.5 * std::log (e3 / e4) / q : slowest, slowest, slowest * 8.0);
     }
 
     // The timing feel. A step with no hit of its own borrows the usual timing of steps like it.
     if (atHits)
     {
-        const double per16 = lp.samplesPer16th();
         const int steps = std::min (kMaxSteps, lp.bars * 16);
         std::vector<float> usual[2];
         std::array<bool, kMaxSteps> known {};
@@ -487,7 +674,7 @@ inline void analyse (Loop& lp, int barsRequested, int gridPerBar, bool atHits, d
             if (! onStep (s.slot)) continue;
             const int step = (int) ((long) s.slot * lp.bars * 16 / lp.slots);
             if (step <= 0 || step >= steps) continue;
-            const float g = (float) std::clamp ((s.start - lp.begin) / per16 - step, -0.5, 0.5);
+            const float g = (float) std::clamp (lp.stepAt (s.start) - step, -0.5, 0.5);
             lp.groove[(size_t) step] = g;
             known[(size_t) step] = true;
             usual[step & 1].push_back (g);
@@ -526,6 +713,7 @@ inline const StyleDef& styleDef (Style s)
         { "Neuro",     true,  (uint16_t) (b0 | b6 | b10), (uint16_t) (b4 | b12), 1.0f,  1.1f,  0.7f, 0.3f,  1.0f },
         { "Half-Time", true,  (uint16_t) (b0 | b10),      b8,                    0.6f,  0.8f,  1.2f, 0.3f,  0.4f },
         { "Breakcore", false, 0, 0,                                        2.2f,  1.6f,  1.3f, 0.0f,  1.0f },
+        { "Original",  false, 0, 0,                                        1.0f,  0.5f,  0.5f, 0.0f,  0.0f },
     };
     return defs[std::clamp ((int) s, 0, (int) Style::Count - 1)];
 }
@@ -586,6 +774,82 @@ inline int homeSlice (const Loop& lp, int bar, int step)
     for (int i = 0; i < lp.numSlices && lp.slices[(size_t) i].slot <= slot; ++i)
         if (lp.slices[(size_t) i].slot == slot) return i;
     return kTie;
+}
+
+// A slice of the same kind and nearly the same loudness, so a swap is heard as another take of the same drum.
+inline int similarSlice (const Loop& lp, int slice, Rng& r)
+{
+    int found = -1, seen = 0;
+    const auto& a = lp.slices[(size_t) slice];
+    for (int i = 0; i < lp.numSlices; ++i)
+    {
+        const auto& b = lp.slices[(size_t) i];
+        if (i == slice || b.kind != a.kind || b.energy > a.energy * 2.5f || b.energy * 2.5f < a.energy) continue;
+        if (r.range (++seen) == 0) found = i;
+    }
+    return found;
+}
+
+// The Original style: the loop as it was played, with one or two small changes in a bar. The first
+// bar of a longer phrase is left alone. Each change is one a drummer could have made.
+inline void varyLightly (std::array<Step, 16>& row, const std::array<std::array<Step, 16>, kMaxBars>& base, const Loop& lp,
+                         int srcBar, int srcBars, int mainSnare, float chaos, float inten, Rng& r)
+{
+    const float want = chaos * (inten > 0.9f ? 6.0f : inten > 0.5f ? 4.5f : 3.0f);
+    const int changes = (int) want + (r.chance (want - std::floor (want)) ? 1 : 0);
+    const auto light = [&] (int s)
+    {
+        const int sl = row[(size_t) s].slice;
+        return sl >= 0 && (lp.slices[(size_t) sl].kind == Kind::Hat || lp.slices[(size_t) sl].kind == Kind::Ghost);
+    };
+    const auto anyStep = [&] (auto wanted)
+    {
+        int found = -1, seen = 0;
+        for (int s = 1; s < 16; ++s) if (wanted (s) && r.range (++seen) == 0) found = s;
+        return found;
+    };
+
+    for (int c = 0; c < changes; ++c)
+    {
+        const float x = r.uni();
+        if (x < 0.26f && srcBars > 1)
+        {
+            // The same beat from another bar of the loop.
+            const int beat = 1 + r.range (3), other = (srcBar + 1 + r.range (srcBars - 1)) % srcBars;
+            if (base[(size_t) other][(size_t) (beat * 4)].slice >= 0)
+                for (int k = beat * 4; k < beat * 4 + 4; ++k) row[(size_t) k] = base[(size_t) other][(size_t) k];
+        }
+        else if (x < 0.52f)
+        {
+            // Another take of the same drum.
+            const int s = anyStep ([&] (int i) { return row[(size_t) i].slice >= 0; });
+            if (s > 0) if (const int other = similarSlice (lp, row[(size_t) s].slice, r); other >= 0) row[(size_t) s].slice = (int16_t) other;
+        }
+        else if (x < 0.68f)
+        {
+            // A hat or ghost note played twice.
+            const int s = anyStep (light);
+            if (s > 0) { row[(size_t) s].repeats = 2; row[(size_t) s].gain = 0.85f; }
+        }
+        else if (x < 0.80f)
+        {
+            // A hat or ghost note left out: the hit before it rings on.
+            const int s = anyStep (light);
+            if (s > 0) row[(size_t) s] = Step();
+        }
+        else
+        {
+            // A soft snare in one of the usual places, if nothing loud is there.
+            static const int spots[] = { 7, 9, 15 };
+            const int s = spots[r.range (3)];
+            if (row[(size_t) s].slice < 0 || light (s))
+            {
+                row[(size_t) s].slice = (int16_t) mainSnare;
+                row[(size_t) s].gain = 0.35f;
+                row[(size_t) s].repeats = 1;
+            }
+        }
+    }
 }
 
 // How heavily a bar gets edited: quiet at the top of the phrase, biggest in the last bar.
@@ -685,17 +949,23 @@ inline void generate (Pattern& pat, const Loop& lp, const GenParams& gp, uint32_
             const float pRoll = std::clamp (rolls * def.rolls * (0.04f + 0.96f * std::pow (inten, 1.5f)), 0.0f, 1.0f);
             if (r.chance (pRoll))
             {
-                if (inten > 0.9f)       rollLen = r.chance (rolls * 0.5f) ? 8 : 4;
+                if (gp.style == Style::Original) rollLen = 2;
+                else if (inten > 0.9f)  rollLen = r.chance (rolls * 0.5f) ? 8 : 4;
                 else if (inten > 0.5f)  rollLen = r.chance (0.5f) ? 4 : 2;
                 else                    rollLen = 2;
             }
             const int rollStart = 16 - rollLen;
+
+            const bool original = gp.style == Style::Original;
+            if (original && (bar > 0 || bars == 1))
+                varyLightly (row, base, lp, bar % srcBars, srcBars, mainSnare, chaos, inten, r);
 
             // Edits.
             int lastTrig = row[0].slice >= 0 ? row[0].slice : mainKick;
             for (int s = (anchorFree && bar > 0) ? 0 : 1; s < rollStart; ++s)
             {
                 Step& st = row[(size_t) s];
+                if (original) { if (st.slice >= 0) lastTrig = st.slice; continue; }
                 const bool prot = isProtected (s);
                 const float posW = s < 8 ? 0.4f : (s < 12 ? 0.8f : 1.3f);
                 const float p = std::clamp (chaos * def.chaos * inten * posW * (prot ? 0.15f : 1.0f), 0.0f, 0.95f);
@@ -844,8 +1114,8 @@ public:
         reset();
     }
 
-    void reset()       { for (auto& v : voices) v.active = false; }
-    void releaseAll()  { for (auto& v : voices) if (v.active) { if (v.wait > 0) v.active = false; v.remaining = std::min (v.remaining, fade); } }
+    void reset()       { run.slice = -1; for (auto& v : voices) v.active = false; }
+    void releaseAll()  { run.slice = -1; for (auto& v : voices) if (v.active) { if (v.wait > 0) v.active = false; v.remaining = std::min (v.remaining, fade); } }
 
     // Returns the slice that was triggered, or -1.
     int trigger (const Loop& lp, const Pattern& pat, int idx, int sub, double stepSamples, const PlayParams& pp)
@@ -870,37 +1140,36 @@ public:
         const double nextShift = next < pat.numSteps ? pat.steps[(size_t) next].shift : 0.0;
         double hostLen = stepSamples * std::max (0.05, span + nextShift - (idx > 0 ? st.shift : 0.0f)) / reps;
         const float gate = std::clamp (st.gate * pp.gate, 0.05f, 1.0f);
-        const double avail = std::max (4.0, (double) (std::min (sl.playEnd, lp.length()) - sl.start));
-        double wait = 0;
+        const int len = lp.length();
+        const double avail = std::max (4.0, (double) (std::min (sl.hitEnd, len) - sl.start));
         if (st.reverse)
         {
             // Too little audio to fill the gap: start later, so the swell still ends on the next hit.
-            wait = std::max (0.0, hostLen - avail / inc);
-            hostLen -= wait;
+            const double wait = std::max (0.0, hostLen - avail / inc);
+            hostLen = (hostLen - wait) * gate;
+            if (hostLen < 4.0) return st.slice;
+            Voice& v = start (lp, sl, sl.start, avail, hostLen, -inc, st.gain);
+            v.pos = std::min ((double) len - 2.0, sl.start + hostLen * inc - 1.0);
+            v.wait = (int) wait;
+            return st.slice;
         }
         hostLen *= gate;
         if (hostLen < 4.0) return st.slice;
-        if (! st.reverse && gate >= 1.0f) hostLen += fade;   // overlap into the next hit's fade-in
 
-        Voice* v = &voices[0];
-        for (auto& c : voices)
+        // Further drums in the slice belong to this part of the bar. In their own place they are played
+        // too, moved to the project's tempo; anywhere else they would land on top of the next hit.
+        const long at = (long) sl.slot * lp.bars * 16;
+        const bool ownPlace = reps == 1 && sl.inners > 0 && at % lp.slots == 0 && at / lp.slots % 16 == idx % 16;
+        const double onset = lp.stepAt (sl.start);
+        double first = hostLen;
+        if (ownPlace && (lp.stepAt (sl.hitEnd) - onset) * stepSamples < hostLen - 2 * fade)
         {
-            if (! c.active) { v = &c; break; }
-            if (c.remaining < v->remaining) v = &c;
+            first = (lp.stepAt (sl.hitEnd) - onset) * stepSamples;
+            run = Run();
+            run.slice = st.slice;  run.next = first;  run.end = hostLen;  run.onset = onset;  run.step = stepSamples;
+            run.inc = inc;  run.gain = st.gain;  run.overlap = gate >= 1.0f;
         }
-        v->active = true;
-        v->age = 0;
-        v->remaining = (int) hostLen;
-        v->gain = st.gain;
-        v->inc = st.reverse ? -inc : inc;
-        v->pos = st.reverse ? std::min ((double) lp.length() - 2.0, sl.start + hostLen * inc - 1.0) : (double) sl.start;
-        v->wait = (int) wait;
-        v->travelled = 0;
-        // If the hit has to last longer than the audio there is, its tail bounces back and forth and fades.
-        v->hi = sl.start + avail + fade * inc;
-        v->lo = std::max (sl.start + avail * 0.5, sl.start + avail - 0.05 * lp.rate);
-        v->decay = sl.decay;
-        v->inTail = false;
+        start (lp, sl, sl.start, avail, first + (first < hostLen || gate >= 1.0f ? fade : 0), inc, st.gain);
         return st.slice;
     }
 
@@ -909,6 +1178,7 @@ public:
         const int len = lp.length();
         const float* L = lp.L.data();
         const float* R = lp.R.data();
+        if (run.slice >= 0) nextInner (lp);
         for (auto& v : voices)
         {
             if (! v.active) continue;
@@ -941,6 +1211,45 @@ public:
 private:
     struct Voice { bool active = false; double pos = 0, inc = 1; int remaining = 0, age = 0, wait = 0; float gain = 1;
                    bool inTail = false; double lo = 0, hi = 0, decay = 0, travelled = 0; };
+
+    // The drums inside a slice, still to be played after its first one. Times are host samples from the trigger.
+    struct Run { int slice = -1, k = 0; double age = 0, next = 0, end = 0, onset = 0, step = 1, inc = 1; float gain = 1; bool overlap = true; };
+    Run run;
+
+    Voice& start (const Loop& lp, const Slice& sl, int from, double avail, double hostLen, double inc, float gain)
+    {
+        Voice* v = &voices[0];
+        for (auto& c : voices)
+        {
+            if (! c.active) { v = &c; break; }
+            if (c.remaining < v->remaining) v = &c;
+        }
+        *v = Voice();
+        v->active = true;
+        v->remaining = (int) hostLen;       // a fade longer than its place, overlapping the next hit's fade-in
+        v->gain = gain;
+        v->inc = inc;
+        v->pos = from;
+        // If the hit has to last longer than the audio there is, its tail bounces back and forth and fades.
+        v->hi = from + avail + fade * std::abs (inc);
+        v->lo = std::max (from + avail * 0.5, from + avail - 0.05 * lp.rate);
+        v->decay = sl.decay;
+        return *v;
+    }
+
+    void nextInner (const Loop& lp)
+    {
+        if (run.age++ < run.next) return;
+        const Slice& sl = lp.slices[(size_t) run.slice];
+        const int from = lp.innerHits[(size_t) (sl.inner + run.k)];
+        const bool last = ++run.k >= sl.inners;
+        const int to = last ? std::min (sl.playEnd, lp.length()) : lp.innerHits[(size_t) (sl.inner + run.k)];
+        const double begin = run.next, until = last ? run.end : std::min (run.end, std::max (begin + 4.0, (lp.stepAt (to) - run.onset) * run.step));
+        for (auto& v : voices) if (v.active) v.remaining = std::min (v.remaining, fade);
+        start (lp, sl, from, std::max (4.0, (double) (to - from)), until - begin + (until < run.end || run.overlap ? fade : 0), run.inc, run.gain);
+        run.next = until;
+        if (last || until >= run.end - 2 * fade) run.slice = -1;
+    }
 
     static float at (const float* d, int len, int i) { return i >= 0 && i < len ? d[i] : 0.0f; }
     static float hermite (const float* d, int len, int i, float f)

@@ -4,6 +4,7 @@
 #include <juce_audio_utils/juce_audio_utils.h>
 
 #include "AmenEngine.h"
+#include "Presets.h"
 
 class AmenProcessor : public juce::AudioProcessor
 {
@@ -117,7 +118,9 @@ private:
     std::atomic<double> lastBpm { 174.0 };
     double previewPpq = 0.0;
     double hostRate = 44100.0;
-    int currentProgram = 8;
+    int currentProgram = kFirstPreset;
+    std::vector<double> beatsFound;   // the beats of the loop as first found, saved with the project
+    bool followBeats = true;          // off for projects from before 0.3, so they keep their slices
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (AmenProcessor)
 };

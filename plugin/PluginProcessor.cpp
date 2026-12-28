@@ -49,12 +49,12 @@ juce::AudioProcessorValueTreeState::ParameterLayout AmenProcessor::createLayout(
                              .withStringFromValueFunction ([] (float v, int) { return String (roundToInt (v * 100.0f)); })
                              .withValueFromStringFunction ([] (const String& s) { return s.getFloatValue() / 100.0f; });
 
-    layout.add (std::make_unique<AudioParameterChoice> (ParameterID { "style", 1 }, "Style", styleNames(), 1));
-    layout.add (std::make_unique<AudioParameterFloat> (ParameterID { "chaos", 1 }, "Chaos", NormalisableRange<float> (0.0f, 1.0f, 0.01f), 0.45f, percent));
-    layout.add (std::make_unique<AudioParameterFloat> (ParameterID { "rolls", 1 }, "Rolls", NormalisableRange<float> (0.0f, 1.0f, 0.01f), 0.6f, percent));
-    layout.add (std::make_unique<AudioParameterFloat> (ParameterID { "reverse", 1 }, "Reverse", NormalisableRange<float> (0.0f, 1.0f, 0.01f), 0.3f, percent));
+    layout.add (std::make_unique<AudioParameterChoice> (ParameterID { "style", 1 }, "Style", styleNames(), (int) kPresets[kFirstPreset].style));
+    layout.add (std::make_unique<AudioParameterFloat> (ParameterID { "chaos", 1 }, "Chaos", NormalisableRange<float> (0.0f, 1.0f, 0.01f), kPresets[kFirstPreset].chaos, percent));
+    layout.add (std::make_unique<AudioParameterFloat> (ParameterID { "rolls", 1 }, "Rolls", NormalisableRange<float> (0.0f, 1.0f, 0.01f), kPresets[kFirstPreset].rolls, percent));
+    layout.add (std::make_unique<AudioParameterFloat> (ParameterID { "reverse", 1 }, "Reverse", NormalisableRange<float> (0.0f, 1.0f, 0.01f), kPresets[kFirstPreset].reverse, percent));
     layout.add (std::make_unique<AudioParameterChoice> (ParameterID { "phrase", 1 }, "Phrase", StringArray { "1 bar", "2 bars", "4 bars", "8 bars" }, 2));
-    layout.add (std::make_unique<AudioParameterInt> (ParameterID { "seed", 1 }, "Seed", 0, 999, presetSeed (8)));
+    layout.add (std::make_unique<AudioParameterInt> (ParameterID { "seed", 1 }, "Seed", 0, 999, presetSeed (kFirstPreset)));
     layout.add (std::make_unique<AudioParameterBool> (ParameterID { "evolve", 1 }, "Evolve", true));
     layout.add (std::make_unique<AudioParameterFloat> (ParameterID { "pitch", 1 }, "Pitch", NormalisableRange<float> (-12.0f, 12.0f, 1.0f), 0.0f,
                                                        AudioParameterFloatAttributes().withStringFromValueFunction ([] (float v, int) { return (v > 0 ? "+" : "") + String (roundToInt (v)) + " st"; })));
@@ -236,8 +236,12 @@ void AmenProcessor::reanalyse (bool keepKinds)
     loop->rate = srcRate;
     loop->builtIn = loopFile == juce::File();
     amen::analyse (*loop, barsSetting > 0 ? barsSetting : barsFound, gridSetting, snapSetting,
-                   hostTempoKnown.load (std::memory_order_relaxed) ? tempo() : 0.0, namedBpm);
+                   hostTempoKnown.load (std::memory_order_relaxed) ? tempo() : 0.0, namedBpm,
+                   beatsFound.empty() ? nullptr : &beatsFound, followBeats);
     barsFound = loop->bars;
+    beatsFound = loop->beats;
+    if (followBeats && beatsFound.empty() && loop->numSlices > 0)      // dead even: remembered all the same
+        for (int i = 0; i <= loop->bars * 4; ++i) beatsFound.push_back (loop->timeOf (i * 4.0));
 
     if (keepKinds && (int) kindOverrides.size() == loop->numSlices)
     {
@@ -262,6 +266,8 @@ void AmenProcessor::loadDemo()
     loopFile = juce::File();
     namedBpm = 0.0;
     barsFound = 0;
+    beatsFound.clear();
+    followBeats = true;
     reanalyse (false);
 }
 
@@ -290,6 +296,8 @@ bool AmenProcessor::loadFile (const juce::File& file)
     loopFile = file;
     namedBpm = tempoFromFile (file, *reader);
     barsFound = 0;
+    beatsFound.clear();
+    followBeats = true;
     missing.clear();
     problem.clear();
     unlockAll();
@@ -304,6 +312,8 @@ void AmenProcessor::setLoopSettings (int bars, int gridPerBar, bool snap)
     gridSetting = gridPerBar;
     snapSetting = snap;
     barsFound = 0;
+    beatsFound.clear();
+    followBeats = true;
     reanalyse (false);
 }
 
@@ -369,10 +379,13 @@ void AmenProcessor::applyPreset (int index)
 void AmenProcessor::getStateInformation (juce::MemoryBlock& dest)
 {
     juce::XmlElement root ("AMEN");
-    root.setAttribute ("version", 2);
+    root.setAttribute ("version", followBeats ? 3 : 2);
     root.setAttribute ("file", loopFile == juce::File() ? juce::String() : loopFile.getFullPathName());
     root.setAttribute ("bars", barsSetting);
     root.setAttribute ("barsfound", barsFound);
+    juce::StringArray beats;
+    for (double b : beatsFound) beats.add (juce::String (b, 2));
+    root.setAttribute ("beats", beats.joinIntoString (" "));
     root.setAttribute ("grid", gridSetting);
     root.setAttribute ("snap", snapSetting);
     root.setAttribute ("dark", darkTheme);
@@ -451,6 +464,14 @@ void AmenProcessor::setStateInformation (const void* data, int size)
     };
     int bars = root->getIntAttribute ("barsfound", 0);
     if (version1 && uiLoop != nullptr) bars = barsInVersion1 (uiLoop->length() / uiLoop->rate);
+    if (root->getIntAttribute ("version", 1) < 3) { followBeats = false; beatsFound.clear(); }
+    else if (loaded)
+    {
+        beatsFound.clear();
+        for (const auto& b : juce::StringArray::fromTokens (root->getStringAttribute ("beats"), " ", ""))
+            if (const double at = b.getDoubleValue(); at >= 0.0 && at < 1.0e8 && (beatsFound.empty() || at > beatsFound.back() + 64.0)) beatsFound.push_back (at);
+        if (beatsFound.size() % 4 != 1) beatsFound.clear();
+    }
     if (barsSetting == 0 && bars > 0 && uiLoop != nullptr)
     {
         barsFound = juce::jlimit (1, 8, bars);
