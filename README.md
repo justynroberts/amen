@@ -4,7 +4,20 @@ Auto DnB break chopper. Load a loop, it slices it, works out which slices are ki
 ghost notes, then writes jungle-style edits for you: anchors held, fills shuffled, rolls and reverse
 pickups placed where a person would put them in a 2, 4 or 8 bar phrase.
 
-VST3, AU and standalone for macOS, VST3 for Windows. A Fintonlabs plugin. Version 0.3.
+VST3, AU, CLAP and standalone for macOS, VST3 and CLAP for Windows. A Fintonlabs plugin. Version 0.3.
+
+## Quick start
+
+1. Install it with [Audio by Fintonlabs](https://github.com/justynroberts/audio-by-fintonlabs/releases/latest) (Mac and Windows), or take the disk image from this repo's releases. Then quit and reopen your music software so it sees the plug-in.
+2. Put Amen! on a MIDI or instrument track. It needs no notes: it plays along with the host's transport.
+3. Press PREVIEW to hear the built-in break. PREVIEW runs the plug-in at the project tempo while the host is stopped. The built-in break is only for trying things out, so it stays silent when you press the host's Play with PREVIEW off.
+4. Load your own loop: press LOAD, or drop the file onto the window (WAV, AIFF, FLAC, MP3 or OGG, no longer than a minute). The top right shows its name, tempo, bars and slices, or says why it was not loaded.
+5. Press Play in the host. Your loop follows the host's tempo and song position, with no need for PREVIEW.
+6. Click the preset name at the top (a new Amen! opens on Close to Home) and choose Jungle, then Jungle Standard. The < and > buttons step through the presets. A preset changes the edits, not the loop.
+7. Style picks the kind of edit, Chaos sets how many steps get changed, and Rolls sets how often a bar ends in a roll. The dice beside Seed gives a new variation with the same settings.
+8. If the tempo or number of bars at the top right looks wrong, set Loop bars by hand in place of auto.
+
+The rest of this README covers every control, editing single steps and dragging the result out as audio.
 
 ## Download
 
@@ -67,5 +80,5 @@ Projects saved before 0.3 keep the slices they had. Load the loop again to have 
 
 ## Credits
 
-Built with JUCE (AGPLv3 unless you hold a commercial licence). Type is Fragment Mono (SIL Open Font
+Amen!'s own code is under the MIT licence (`LICENSE`). Built with JUCE (AGPLv3 unless you hold a commercial licence). Type is Fragment Mono (SIL Open Font
 License, see `assets/FragmentMono-OFL.txt`). Icons are from Iconoir (MIT).
