@@ -38,6 +38,18 @@ juce_add_plugin(Amen
     VST3_CATEGORIES Instrument Sampler
     AU_MAIN_TYPE kAudioUnitType_MusicDevice)
 
+# CLAP, through clap-juce-extensions: a local checkout with -DAMEN_CLAP_PATH, otherwise the pinned commit is fetched.
+# CLAP_ID never changes: hosts find the plug-in by it.
+set(AMEN_CLAP_PATH "" CACHE PATH "Path to a clap-juce-extensions checkout (optional)")
+if(AMEN_CLAP_PATH)
+    add_subdirectory("${AMEN_CLAP_PATH}" clap-juce-extensions EXCLUDE_FROM_ALL)
+else()
+    include(FetchContent)
+    FetchContent_Declare(clap-juce-extensions GIT_REPOSITORY https://github.com/free-audio/clap-juce-extensions.git GIT_TAG 7adee3a1bd4684d4caa5601100e364abccff4b4d)
+    FetchContent_MakeAvailable(clap-juce-extensions)
+endif()
+clap_juce_extensions_plugin(TARGET Amen CLAP_ID "com.fintonlabs.amen" CLAP_FEATURES instrument sampler drum)
+
 juce_add_binary_data(AmenAssets SOURCES
     assets/FragmentMono-Regular.ttf
     assets/icons/dice_three.svg
